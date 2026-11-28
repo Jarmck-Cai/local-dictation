@@ -17,6 +17,8 @@ mod keyboard;
 #[path = "keyboard_state_policy.rs"]
 mod keyboard_state_policy;
 #[cfg(target_os = "windows")]
+use keyboard_state_policy::PrepareError;
+#[cfg(target_os = "windows")]
 #[path = "keyboard_state_windows.rs"]
 mod keyboard_state_windows;
 #[cfg(target_os = "windows")]
@@ -267,8 +269,8 @@ pub(crate) fn any_keyboard_key_down_for_settings(
     {
         match keyboard_state_windows::prepare(bound_high_keys(settings)) {
             Ok(_) => Ok(false),
-            Err("keys_held") => Ok(true),
-            Err(code) => Err(code),
+            Err(PrepareError::Held(_)) => Ok(true),
+            Err(error) => Err(error.code()),
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -280,8 +282,17 @@ pub(crate) fn any_keyboard_key_down_for_settings(
 
 #[cfg(target_os = "windows")]
 pub(crate) fn prepare_keyboard(app: &AppHandle) -> Result<PreparedKeyboard, String> {
-    keyboard_state_windows::prepare(bound_high_keys(&settings::get_settings(app)))
-        .map_err(String::from)
+    keyboard_state_windows::prepare(bound_high_keys(&settings::get_settings(app))).map_err(
+        |error| {
+            match error {
+                PrepareError::Held(reason) => log_keyboard_block("preflight", reason),
+                PrepareError::Unavailable => {
+                    log_keyboard_block("preflight", "reason=keyboard_unavailable");
+                }
+            }
+            error.code().into()
+        },
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -289,7 +300,25 @@ pub(crate) fn keyboard_is_held(
     app: &AppHandle,
     prepared: &PreparedKeyboard,
 ) -> Result<bool, &'static str> {
-    keyboard_state_windows::fast_check(prepared, bound_high_keys(&settings::get_settings(app)))
+    match keyboard_state_windows::fast_check(
+        prepared,
+        bound_high_keys(&settings::get_settings(app)),
+    ) {
+        Ok(None) => Ok(false),
+        Ok(Some(reason)) => {
+            log_keyboard_block("before_injection", reason);
+            Ok(true)
+        }
+        Err(code) => {
+            log_keyboard_block("before_injection", format_args!("reason={code}"));
+            Err(code)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn log_keyboard_block(stage: &str, reason: impl std::fmt::Display) {
+    log::warn!("Paste keyboard check blocked stage={stage} {reason}");
 }
 
 #[cfg(target_os = "windows")]
@@ -302,12 +331,29 @@ pub(crate) fn wait_before_automatic(
         if cancelled() {
             return Err(keyboard::CANCELLED.into());
         }
-        let held = any_keyboard_key_down_for_settings(&settings::get_settings(app))
-            .map_err(String::from)?;
-        match wait.poll(Instant::now(), held, cancelled()) {
+        let held =
+            match keyboard_state_windows::prepare(bound_high_keys(&settings::get_settings(app))) {
+                Ok(_) => None,
+                Err(PrepareError::Held(reason)) => Some(reason),
+                Err(PrepareError::Unavailable) => {
+                    log_keyboard_block("release_wait", "reason=keyboard_unavailable");
+                    return Err(PrepareError::Unavailable.code().into());
+                }
+            };
+        match wait.poll(Instant::now(), held.is_some(), cancelled()) {
             ReleaseDecision::Ready => return Ok(()),
             ReleaseDecision::Cancelled => return Err(keyboard::CANCELLED.into()),
-            ReleaseDecision::TimedOut => return Err("keys_held".into()),
+            ReleaseDecision::TimedOut => {
+                if let Some(reason) = held {
+                    log_keyboard_block("release_wait_timeout", reason);
+                } else {
+                    log_keyboard_block(
+                        "release_wait_timeout",
+                        "reason=no_blocking_key_at_deadline",
+                    );
+                }
+                return Err("keys_held".into());
+            }
             ReleaseDecision::Pending => std::thread::sleep(RELEASE_POLL),
         }
     }

@@ -98,6 +98,7 @@ use std::cell::Cell;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
 use std::collections::VecDeque;
+use super::policy::{self, KeyboardBlock};
 const UNAVAILABLE: &str = "keyboard_unavailable";
 const TOKEN_LIFETIME: Duration = Duration::from_millis(100);
 const DRAIN_LIMIT: usize = 256;
@@ -134,7 +135,7 @@ struct Global;
 impl Global { fn get(&self) -> Option<&'static Result<Observer, &'static str>> { Some(&OBS) } }
 static OBSERVER: Global = Global;
 unsafe fn GetForegroundWindow() -> HWND { HWND(1) }
-fn ordinary_down() -> bool { ORDINARY.load(Ordering::Relaxed) }
+fn ordinary_down() -> Option<i32> { ORDINARY.load(Ordering::Relaxed).then_some(0x12) }
 fn async_high() -> u16 { HIGH.load(Ordering::Relaxed) }
 unsafe fn PeekMessageW(message: &mut MSG, _: Option<HWND>, minimum: u32, maximum: u32, _: u32) -> Bool {
     PEEKS.fetch_add(1,Ordering::Relaxed);
@@ -214,29 +215,31 @@ fn reset() {
 #[test] fn final_fast_check_rejects_new_physical_generation_new_binding_and_ordinary_key() {
     let _lock = LOCK.lock().unwrap(); reset(); HIGH.store(1<<9,Ordering::Relaxed);
     let p = Prepared { generation:1,high:1<<9,at:Instant::now() };
-    assert_eq!(fast_check(&p,0),Ok(false));
-    assert_eq!(fast_check(&p,1<<9),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(None));
+    assert_eq!(fast_check(&p,1<<9),Ok(Some(KeyboardBlock::BoundFunctionKeys(1<<9))));
     OBS.as_ref().unwrap().generation.store(2,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::ObservationChanged { pressed:0, released:0 })));
     HIGH.store(0,Ordering::Relaxed);
+    let reason = fast_check(&p,0).unwrap().unwrap();
+    assert_eq!(reason.to_string(), "reason=keyboard_observation_changed pressed=none released=F22");
     let clear_token = Prepared { generation:1,high:0,at:Instant::now() };
-    assert_eq!(fast_check(&clear_token,0),Ok(true), "physical raw down invalidates proof even after a software key-up made async zero");
+    assert_eq!(fast_check(&clear_token,0),Ok(Some(KeyboardBlock::ObservationChanged { pressed:0, released:0 })), "physical raw down invalidates proof even after a software key-up made async zero");
     OBS.as_ref().unwrap().generation.store(1,Ordering::Relaxed); ORDINARY.store(true,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::AsyncKey(0x12))));
 }
 #[test] fn final_fast_check_rejects_expired_token_stopped_thread_or_changed_high_set() {
     let _lock = LOCK.lock().unwrap(); reset();
     let mut p = Prepared { generation:1,high:0,at:Instant::now()-Duration::from_millis(101) };
-    assert_eq!(fast_check(&p,0),Ok(true)); p.at=Instant::now();
-    HIGH.store(1<<9,Ordering::Relaxed); assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::SnapshotExpired))); p.at=Instant::now();
+    HIGH.store(1<<9,Ordering::Relaxed); assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::FunctionKeysChanged { pressed:1<<9, released:0 })));
     HIGH.store(0,Ordering::Relaxed); OBS.as_ref().unwrap().alive.store(false,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::ObserverStopped)));
 }
 #[test] fn missing_observer_fallback_never_relaxes_any_high_key() {
     let _lock = LOCK.lock().unwrap(); reset();
     let p = Prepared { generation:0,high:0,at:Instant::now() };
-    assert_eq!(fast_check(&p,0),Ok(false)); HIGH.store(1<<9,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(None)); HIGH.store(1<<9,Ordering::Relaxed);
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::FunctionKeysChanged { pressed:1<<9, released:0 })));
 }
 }
 '''
@@ -244,9 +247,14 @@ fn reset() {
 GRACE_TESTS = r'''
 #[cfg(test)] mod grace {
 #![allow(private_interfaces)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
+use super::policy::{KeyboardBlock, PrepareError};
 thread_local! { static CLOCK: Cell<u64> = const { Cell::new(0) }; static RELEASE: Cell<u64> = const { Cell::new(0) }; }
+thread_local! { static LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
+fn log_keyboard_block(stage: &str, detail: impl std::fmt::Display) {
+    LOGS.with(|logs| logs.borrow_mut().push(format!("{stage} {detail}")));
+}
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)] struct Instant(u64);
 impl Instant { fn now() -> Self { Self(CLOCK.with(Cell::get)) } }
 impl std::ops::Add<Duration> for Instant { type Output=Self; fn add(self,d:Duration)->Self { Self(self.0+d.as_millis() as u64) } }
@@ -255,7 +263,17 @@ struct AppHandle;
 mod settings { pub(super) fn get_settings(_: &super::AppHandle) {} }
 mod keyboard { pub const CANCELLED: &str="manual_paste_cancelled"; }
 const RELEASE_POLL: Duration=Duration::from_millis(10);
-fn any_keyboard_key_down_for_settings(_: &()) -> Result<bool,&'static str> { Ok(CLOCK.with(Cell::get)<RELEASE.with(Cell::get)) }
+fn bound_high_keys(_: &()) -> u16 { 0 }
+mod keyboard_state_windows {
+    use super::*;
+    pub(super) fn prepare(_: u16) -> Result<(), PrepareError> {
+        if CLOCK.with(Cell::get) < RELEASE.with(Cell::get) {
+            Err(PrepareError::Held(KeyboardBlock::AsyncKey(0x12)))
+        } else {
+            Ok(())
+        }
+    }
+}
 // REAL_RELEASE_WAIT
 // REAL_AUTOMATIC_WAIT
 #[test] fn actual_auto_grace_allows_release_before_borrowing_clipboard() {
@@ -265,11 +283,18 @@ fn any_keyboard_key_down_for_settings(_: &()) -> Result<bool,&'static str> { Ok(
     CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(550));
     assert_eq!(wait_before_automatic(&AppHandle,||false),Ok(()));
     assert_eq!(CLOCK.with(Cell::get),550);
+    LOGS.with(|logs| assert!(logs.borrow().is_empty()));
 }
 #[test] fn actual_auto_grace_has_an_800ms_deadline_without_keys_or_clipboard() {
     CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(1000));
     assert_eq!(wait_before_automatic(&AppHandle,||false),Err("keys_held".into()));
     assert_eq!(CLOCK.with(Cell::get),800);
+    LOGS.with(|logs| assert_eq!(*logs.borrow(), ["release_wait_timeout reason=async_key_down key=Alt vk=0x12"]));
+}
+#[test] fn actual_auto_grace_reports_deadline_when_the_final_sample_has_no_hold() {
+    CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(800));
+    assert_eq!(wait_before_automatic(&AppHandle,||false),Err("keys_held".into()));
+    LOGS.with(|logs| assert_eq!(*logs.borrow(), ["release_wait_timeout reason=no_blocking_key_at_deadline"]));
 }
 #[test] fn actual_auto_grace_cancel_does_not_wait_until_the_deadline() {
     CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(1000));
@@ -285,8 +310,8 @@ REQUEST_TESTS = r'''
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64,Ordering};
 use std::time::Duration;
-use super::policy::{State,Decision};
-const UNAVAILABLE:&str="keyboard_unavailable";
+use super::policy::{self, State, Decision, KeyboardBlock, PrepareError};
+const UNAVAILABLE:PrepareError=PrepareError::Unavailable;
 const QS_RAWINPUT:u32=1024;
 thread_local! {
  static NOW:Cell<u64>=const {Cell::new(0)};
@@ -316,13 +341,14 @@ fn drain_raw(_:HWND,context:&Context)->bool {
  true
 }
 fn async_high()->u16 {HIGH.with(Cell::get)}
-fn ordinary_down()->bool {
+fn ordinary_down()->Option<i32> {
+ if AFTER_SCAN_DEADLINE.with(|flag|flag.replace(false)) {NOW.with(|clock|clock.set(200));}
  if PENDING_ON_SCAN.with(|flag|flag.replace(false)) {PENDING.with(|flag|flag.set(true));}
  if CHANGE_ON_SCAN.with(|flag|flag.replace(false)) {ACTIVE.with(|ptr|unsafe {(&*ptr.get()).generation.fetch_add(1,Ordering::AcqRel);});}
- false
+ None
 }
 unsafe fn GetQueueStatus(_:u32)->u32 {if PENDING.with(Cell::get) {1<<16} else {0}}
-fn process(context:&Context,deadline:u64)->Result<Prepared,&'static str> {
+fn process(context:&Context,deadline:u64)->Result<Prepared,PrepareError> {
  let request=Request{deadline:Instant(deadline),bound:0};let hwnd=HWND;
  ACTIVE.with(|ptr|ptr.set(context as *const _));
  // REAL_REQUEST_BRANCH
@@ -346,7 +372,7 @@ fn process(context:&Context,deadline:u64)->Result<Prepared,&'static str> {
 #[test] fn deadline_after_scan_is_rejected_without_permanent_failure() {
  let context=Context::new();NOW.with(|c|c.set(100));
  // The source expression's post-scan deadline branch is also exercised by
- // a scripted clock change in ordinary_down (installed by the generator).
+ // a scripted clock change in ordinary_down.
  AFTER_SCAN_DEADLINE.with(|flag|flag.set(true));
  assert_eq!(process(&context,120).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(201));assert!(process(&context,300).is_ok());
@@ -365,7 +391,7 @@ fn process(context:&Context,deadline:u64)->Result<Prepared,&'static str> {
 #[test] fn physical_down_survives_soft_revocation_even_if_async_is_zero() {
  let context=Context::new();context.state.borrow_mut().raw(1,Some(9),true);NOW.with(|c|c.set(100));
  assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
- NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some("keys_held"));
+ NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some(PrepareError::Held(KeyboardBlock::ObservedFunctionKeys(1<<9))));
 }
 #[test] fn session_reset_revokes_prepared_evidence_but_does_not_discard_an_observed_hold() {
  let context=Context::new();HIGH.with(|c|c.set(1<<9));NOW.with(|c|c.set(100));
@@ -373,7 +399,7 @@ fn process(context:&Context,deadline:u64)->Result<Prepared,&'static str> {
  context.state.borrow_mut().raw(1,Some(9),true);
  context.reset();
  assert_ne!(context.generation.load(Ordering::Acquire),prepared.generation);
- assert_eq!(process(&context,400).err(),Some("keys_held"));
+ assert_eq!(process(&context,400).err(),Some(PrepareError::Held(KeyboardBlock::ObservedFunctionKeys(1<<9))));
  context.state.borrow_mut().raw(1,Some(9),false);
  assert!(process(&context,400).is_ok());
 }
@@ -391,7 +417,7 @@ fn process(context:&Context,deadline:u64)->Result<Prepared,&'static str> {
  NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some(UNAVAILABLE));
  assert_eq!(context.state.borrow().query(false,0,0),Decision::Unknown);
 }
-fn accept_reply(received_id:u64,id:u64,deadline:Instant)->Result<(), &'static str> {
+fn accept_reply(received_id:u64,id:u64,deadline:Instant)->Result<(),PrepareError> {
  // REAL_REPLY_GUARD
  Ok(())
 }
@@ -442,7 +468,6 @@ def main():
         reply_start=native.index("if received_id != id")
         reply_end=native.index("\n    result",reply_start)
         request_tests=request_tests.replace("// REAL_REPLY_GUARD",native[reply_start:reply_end])
-        request_tests=request_tests.replace("fn ordinary_down()->bool {", "fn ordinary_down()->bool { if AFTER_SCAN_DEADLINE.with(|flag|flag.replace(false)) {NOW.with(|clock|clock.set(200));}")
         text+=request_tests
     label = "legacy" if args.legacy else "current"
     # Expected red assertions must not poison the fixture's serial-test lock

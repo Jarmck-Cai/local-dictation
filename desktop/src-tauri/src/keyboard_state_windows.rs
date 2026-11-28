@@ -1,5 +1,5 @@
 //! Pass-through Raw Input observer. Only high-function held bits survive a call.
-use super::keyboard_state_policy::{self as policy, Decision, State};
+use super::keyboard_state_policy::{self as policy, Decision, KeyboardBlock, PrepareError, State};
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,7 +46,7 @@ struct Request {
     id: u64,
     bound: u16,
     deadline: Instant,
-    reply: mpsc::SyncSender<(u64, Result<Prepared, &'static str>)>,
+    reply: mpsc::SyncSender<(u64, Result<Prepared, PrepareError>)>,
 }
 /// Short-lived evidence prepared before the transaction's final lease check.
 pub(crate) struct Prepared {
@@ -82,8 +82,8 @@ fn async_high() -> u16 {
         }
     })
 }
-fn ordinary_down() -> bool {
-    (0x08..=0xfe).any(|vk| {
+fn ordinary_down() -> Option<i32> {
+    (0x08..=0xfe).find(|&vk| {
         !(i32::from(policy::FIRST_HIGH)..=i32::from(policy::LAST_HIGH)).contains(&vk)
             && unsafe { GetAsyncKeyState(vk) } < 0
     })
@@ -380,23 +380,26 @@ fn run(
             };
             let result = if Instant::now() >= request.deadline {
                 context.changed();
-                Err(UNAVAILABLE)
+                Err(PrepareError::Unavailable)
             } else if !ours(hwnd) || !drain_raw(hwnd, &context) {
                 context.fail();
-                Err(UNAVAILABLE)
+                Err(PrepareError::Unavailable)
             } else {
                 let generation = context.generation.load(Ordering::Acquire);
                 let high = async_high();
                 let ordinary = ordinary_down();
-                let result = context.state.borrow().query(ordinary, high, request.bound);
+                let result = context
+                    .state
+                    .borrow()
+                    .query(ordinary.is_some(), high, request.bound);
                 if result == Decision::Unknown {
-                    Err(UNAVAILABLE)
+                    Err(PrepareError::Unavailable)
                 } else if Instant::now() >= request.deadline
                     || unsafe { GetQueueStatus(QS_RAWINPUT) } >> 16 != 0
                     || context.generation.load(Ordering::Acquire) != generation
                 {
                     context.changed();
-                    Err(UNAVAILABLE)
+                    Err(PrepareError::Unavailable)
                 } else if result == Decision::Ready {
                     Ok(Prepared {
                         generation,
@@ -404,7 +407,13 @@ fn run(
                         at: Instant::now(),
                     })
                 } else {
-                    Err("keys_held")
+                    let reason = policy::sampled_hold(ordinary, high & request.bound)
+                        .unwrap_or_else(|| {
+                            KeyboardBlock::ObservedFunctionKeys(
+                                context.state.borrow().observed_function_keys(),
+                            )
+                        });
+                    Err(PrepareError::Held(reason))
                 }
             };
             let _ = request.reply.send((request.id, result));
@@ -463,18 +472,18 @@ pub(crate) fn start() -> Result<(), &'static str> {
         .map_err(|error| *error)
 }
 
-pub(crate) fn prepare(bound: u16) -> Result<Prepared, &'static str> {
+pub(crate) fn prepare(bound: u16) -> Result<Prepared, PrepareError> {
     if unsafe { GetForegroundWindow() }.is_invalid() {
-        return Err(UNAVAILABLE);
+        return Err(PrepareError::Unavailable);
     }
     let high = async_high();
-    if ordinary_down() || high & bound != 0 {
-        return Err("keys_held");
+    if let Some(reason) = policy::sampled_hold(ordinary_down(), high & bound) {
+        return Err(PrepareError::Held(reason));
     }
     let observer = match OBSERVER.get() {
         Some(Ok(observer)) => {
             if !observer.alive.load(Ordering::Acquire) {
-                return Err(UNAVAILABLE);
+                return Err(PrepareError::Unavailable);
             }
             observer
         }
@@ -487,7 +496,7 @@ pub(crate) fn prepare(bound: u16) -> Result<Prepared, &'static str> {
                 at: Instant::now(),
             })
         }
-        _ => return Err(UNAVAILABLE),
+        _ => return Err(PrepareError::Unavailable),
     };
     let (send, receive) = mpsc::sync_channel(1);
     let id = NEXT_QUERY.fetch_add(1, Ordering::Relaxed);
@@ -500,7 +509,7 @@ pub(crate) fn prepare(bound: u16) -> Result<Prepared, &'static str> {
             deadline,
             reply: send,
         })
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| PrepareError::Unavailable)?;
     unsafe {
         PostMessageW(
             Some(HWND(observer.hwnd as *mut _)),
@@ -509,41 +518,56 @@ pub(crate) fn prepare(bound: u16) -> Result<Prepared, &'static str> {
             LPARAM(0),
         )
     }
-    .map_err(|_| UNAVAILABLE)?;
+    .map_err(|_| PrepareError::Unavailable)?;
     let (received_id, result) = receive
         .recv_timeout(QUERY_TIMEOUT)
-        .map_err(|_| UNAVAILABLE)?;
+        .map_err(|_| PrepareError::Unavailable)?;
     if received_id != id || Instant::now() >= deadline {
-        return Err(UNAVAILABLE);
+        return Err(PrepareError::Unavailable);
     }
     result
 }
 
 /// No observer IPC after this point. The caller performs the final clipboard
 /// lease check after prepare and invokes this only at the single key boundary.
-pub(crate) fn fast_check(prepared: &Prepared, bound: u16) -> Result<bool, &'static str> {
+pub(crate) fn fast_check(
+    prepared: &Prepared,
+    bound: u16,
+) -> Result<Option<KeyboardBlock>, &'static str> {
     if unsafe { GetForegroundWindow() }.is_invalid() {
         return Err(UNAVAILABLE);
     }
     let ordinary = ordinary_down();
     let high = async_high();
-    if ordinary || high & bound != 0 {
-        return Ok(true);
+    if let Some(reason) = policy::sampled_hold(ordinary, high & bound) {
+        return Ok(Some(reason));
     }
+    let changed_functions = || KeyboardBlock::FunctionKeysChanged {
+        pressed: high & !prepared.high,
+        released: prepared.high & !high,
+    };
     if prepared.generation == 0 {
-        return Ok(high != 0 || prepared.at.elapsed() > TOKEN_LIFETIME);
+        return Ok(if high != 0 {
+            Some(changed_functions())
+        } else {
+            (prepared.at.elapsed() > TOKEN_LIFETIME).then_some(KeyboardBlock::SnapshotExpired)
+        });
     }
     let observer = OBSERVER
         .get()
         .ok_or(UNAVAILABLE)?
         .as_ref()
         .map_err(|e| *e)?;
-    if !observer.alive.load(Ordering::Acquire)
-        || prepared.at.elapsed() > TOKEN_LIFETIME
-        || observer.generation.load(Ordering::Acquire) != prepared.generation
-        || high != prepared.high
-    {
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(if !observer.alive.load(Ordering::Acquire) {
+        Some(KeyboardBlock::ObserverStopped)
+    } else if prepared.at.elapsed() > TOKEN_LIFETIME {
+        Some(KeyboardBlock::SnapshotExpired)
+    } else if observer.generation.load(Ordering::Acquire) != prepared.generation {
+        Some(KeyboardBlock::ObservationChanged {
+            pressed: high & !prepared.high,
+            released: prepared.high & !high,
+        })
+    } else {
+        (high != prepared.high).then(changed_functions)
+    })
 }

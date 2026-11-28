@@ -18,10 +18,10 @@ pub(crate) fn fixed_probe(pid: u32) -> Result<(), String> {
         "轻述远程输入测试 RDP B1 😀 END",
         false,
         || false,
-        || crate::keyboard_state_windows::prepare(0),
+        || crate::keyboard_state_windows::prepare(0).map_err(|error| error.code()),
         |prepared| match crate::keyboard_state_windows::fast_check(prepared, 0)? {
-            true => Err("keys_held"),
-            false => Ok(()),
+            Some(_) => Err("keys_held"),
+            None => Ok(()),
         },
     )?;
     println!("os_accepted_all=true remote_insertion_unconfirmed=true clipboard_api_calls=0");
