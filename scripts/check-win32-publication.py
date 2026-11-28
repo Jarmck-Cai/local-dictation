@@ -425,6 +425,25 @@ mod publication_tests {
         reset(false); SYSTEM.with(|s| s.borrow_mut().copy_after_injection = true);
         assert_eq!(transaction(true), Ok(false)); new_copy_preserved(1);
     }
+    #[cfg(not(baseline_v017))]
+    #[test]
+    fn failed_input_reports_copy_only_when_native_settlement_kept_the_result() {
+        for concurrent_copy in [false, true] {
+            reset(false);
+            let mut clipboard = WinClipboard::new(true).unwrap();
+            let result = policy::transact_with_preflight_and_retention(
+                &mut clipboard, "synthetic-transcript",
+                || {
+                    if concurrent_copy { new_user_copy(true); }
+                    Err("keys_held".into())
+                },
+                || panic!("a rejected preflight must not send keys"),
+                || false, policy::Retention::CopyOnFailure,
+            );
+            assert_eq!(result, Err("keys_held".into()));
+            assert_eq!(clipboard.retained_result, !concurrent_copy);
+        }
+    }
     #[test]
     fn no_recoverable_original_payload_keeps_current_text_after_one_input() {
         reset(true); SYSTEM.with(|s| s.borrow_mut().restore_unavailable = true);

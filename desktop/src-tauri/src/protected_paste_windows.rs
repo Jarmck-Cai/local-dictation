@@ -611,6 +611,7 @@ struct WinClipboard {
     began: Instant,
     injected_at: Option<Instant>,
     retained_text: Option<Global>,
+    retained_result: bool,
 }
 impl WinClipboard {
     fn new(_copy_result: bool) -> Result<Self, &'static str> {
@@ -628,6 +629,7 @@ impl WinClipboard {
             began: Instant::now(),
             injected_at: None,
             retained_text: None,
+            retained_result: false,
         })
     }
     fn current_sequence(&self) -> Result<u32, &'static str> {
@@ -891,7 +893,7 @@ impl WinClipboard {
                 self.context.text.borrow_mut().take();
                 self.mutated = false;
                 lock.close().map_err(|_| RESTORE_FAILED)?;
-                return policy::settlement_result(cancelled);
+                return policy::settlement_result(cancelled).map(|()| self.retained_result = true);
             }
             // Publication failed after EmptyClipboard. Keep the same lock and
             // restore whatever was saved before reporting a real system failure.
@@ -912,7 +914,8 @@ impl WinClipboard {
                 restored_payload = true;
             }
         }
-        if !self.saved.is_empty() && !restored_payload {
+        let retained_result = !self.saved.is_empty() && !restored_payload;
+        if retained_result {
             // Partial original content is useful and remains internally
             // consistent: never mix it with the current transcript. Only when
             // every payload restore failed do we replace it with current text.
@@ -927,7 +930,7 @@ impl WinClipboard {
         self.context.text.borrow_mut().take();
         self.mutated = false;
         lock.close().map_err(|_| RESTORE_FAILED)?;
-        policy::settlement_result(cancelled)
+        policy::settlement_result(cancelled).map(|()| self.retained_result = retained_result)
     }
 }
 impl Drop for WinClipboard {
@@ -1101,6 +1104,7 @@ pub(super) fn run_with_preflight(
         inject,
         is_cancelled,
         policy::Retention::from_copy_flag(copy_result),
+        &mut false,
     )
 }
 
@@ -1110,15 +1114,18 @@ pub(super) fn run_with_preflight_and_retention(
     inject: impl FnOnce() -> Result<(), String>,
     is_cancelled: impl Fn() -> bool,
     retention: policy::Retention,
+    clipboard_copied: &mut bool,
 ) -> Result<bool, String> {
     let mut clipboard =
         WinClipboard::new(retention != policy::Retention::Restore).map_err(String::from)?;
-    policy::transact_with_preflight_and_retention(
+    let result = policy::transact_with_preflight_and_retention(
         &mut clipboard,
         text,
         preflight,
         inject,
         is_cancelled,
         retention,
-    )
+    );
+    *clipboard_copied = clipboard.retained_result;
+    result
 }

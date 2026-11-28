@@ -1147,6 +1147,14 @@
       }
     },
     "autoPaste": {
+      "blockedAndCopied": {
+        "title": "本次未自动输入",
+        "description": "结果已复制到剪贴板。"
+      },
+      "uncertainAndCopied": {
+        "title": "尚未确认输入结果",
+        "description": "结果已复制到剪贴板。请先检查输入框，避免重复粘贴。"
+      },
       "clipboard_busy": {
         "title": "剪贴板正被其他程序占用",
         "description": "其他程序持续占用系统剪贴板，本次尚未输入。可稍后将光标放在目标输入框使用补贴快捷键继续，或手动复制结果。"

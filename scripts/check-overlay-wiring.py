@@ -120,7 +120,7 @@ fn scenario(name: &str, style: OverlayStyle, supports_streaming: bool,
 fn paste_error_scenario(name: &str, error: &str) {
     *OVERLAY_NOTICE.lock().unwrap() = OverlayNotice::new();
     let app = AppHandle { settings: Settings { overlay_style: OverlayStyle::None }, emitted: Mutex::new(vec![]) };
-    OVERLAY_NOTICE.lock().unwrap().report_paste_error(paste_delivery::paste_error_code(error));
+    OVERLAY_NOTICE.lock().unwrap().report_paste_error(paste_delivery::paste_error_code(error), false);
     let rendered = sync_overlay_on_main(&app);
     assert_eq!(rendered.update.failures, OverlayNotice::PASTE);
     assert!(rendered.update.failure_generation > 0);
@@ -152,11 +152,13 @@ fn main() {
     // Shortcut-driven paste/copy recovery clears only the paste error bit.
     *OVERLAY_NOTICE.lock().unwrap() = OverlayNotice::new();
     let app = AppHandle { settings: Settings { overlay_style: OverlayStyle::None }, emitted: Mutex::new(vec![]) };
-    OVERLAY_NOTICE.lock().unwrap().report_paste_error("keys_held");
+    OVERLAY_NOTICE.lock().unwrap().report_paste_error("keys_held", true);
+    assert!(sync_overlay_on_main(&app).update.clipboard_copied);
     assert!(OVERLAY_NOTICE.lock().unwrap().acknowledge_paste_recovery());
     let cleared = sync_overlay_on_main(&app);
     assert_eq!(cleared.state, None);
     assert_eq!(cleared.update.failures, 0);
+    assert!(!cleared.update.clipboard_copied);
 }
 '''.replace("NOTICE_PATH", notice_path).replace("DELIVERY_PATH", delivery_path).replace("SNAPSHOT", snapshot).replace("WRAPPERS", wrappers).replace("SYNC", sync).replace("ENTRY", entry)
 OUTPUTS.mkdir(exist_ok=True)

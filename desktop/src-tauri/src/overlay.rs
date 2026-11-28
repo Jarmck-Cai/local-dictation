@@ -20,6 +20,7 @@ struct OverlayUpdate {
     capture_generation: u64,
     capture_ready: bool,
     paste_error_code: &'static str,
+    clipboard_copied: bool,
 }
 
 fn overlay_failures() -> u8 {
@@ -46,10 +47,15 @@ fn register_failure_listeners(app_handle: &AppHandle) {
             .and_then(|value| value.get("code"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or("failed");
+        let clipboard_copied = payload
+            .as_ref()
+            .and_then(|value| value.get("clipboard_copied"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
         OVERLAY_NOTICE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .report_paste_error(code);
+            .report_paste_error(code, clipboard_copied);
         // Deliver the same restricted reason to the native recovery window;
         // a toast in a hidden settings WebView is not sufficient feedback.
         queue_overlay_update(&app);
@@ -619,6 +625,7 @@ fn sync_overlay_on_main(app_handle: &AppHandle) {
             capture_generation: notice.capture_generation(),
             capture_ready: notice.capture_ready(),
             paste_error_code: notice.paste_error_code(),
+            clipboard_copied: notice.clipboard_copied(),
         };
         (state, update, notice.progress().unwrap_or("idle"))
     };

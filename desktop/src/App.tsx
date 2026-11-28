@@ -99,6 +99,13 @@ function App() {
       }
     });
     void register<unknown>("paste-error", (payload) => {
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "clipboard_copied" in payload &&
+        payload.clipboard_copied === true
+      )
+        return; // The native recovery panel already confirms the copy.
       const code = pasteErrorCode(payload);
       toast.error(
         t(

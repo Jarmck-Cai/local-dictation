@@ -48,6 +48,7 @@ const setup = () => {
   const copies: ReturnType<typeof deferred>[] = [];
   const states: OverlayCopyState[] = [];
   const dismissals: number[] = [];
+  const countdowns: (number | null)[] = [];
   const controller = new OverlayCopyController({
     copy: () => {
       const result = deferred();
@@ -58,11 +59,53 @@ const setup = () => {
       dismissals.push(generation);
     },
     onCopyState: (state) => states.push(state),
+    onCountdown: (generation) => countdowns.push(generation),
     schedule: clock.schedule,
   });
   controller.show(firstNotice);
-  return { controller, clock, copies, states, dismissals };
+  return { controller, clock, copies, states, dismissals, countdowns };
 };
+
+// Only a receipt for the current paste-only failure starts a five-second timer.
+{
+  const h = setup();
+  h.clock.advance(6000);
+  assert.deepEqual(h.dismissals, []);
+  assert.equal(h.countdowns.slice(-1)[0], null);
+  const confirmed = {
+    ...firstNotice,
+    failure_generation: 8,
+    clipboard_copied: true,
+  };
+  h.controller.show(confirmed);
+  assert.equal(h.countdowns.slice(-1)[0], 8);
+  h.clock.advance(4999);
+  h.controller.show({ ...confirmed });
+  assert.deepEqual(h.dismissals, []);
+  h.clock.advance(1);
+  assert.deepEqual(h.dismissals, [8]);
+  assert.equal(h.countdowns.slice(-1)[0], null);
+}
+
+for (const changes of [
+  { failures: 3, failure_generation: 9, clipboard_copied: true },
+  { failure_generation: 9, clipboard_copied: false },
+  { capture_generation: 5, clipboard_copied: false },
+]) {
+  const h = setup();
+  const confirmed = {
+    ...firstNotice,
+    failure_generation: 8,
+    clipboard_copied: true,
+  };
+  h.controller.show(confirmed);
+  const queued = h.clock.tasks[0].callback;
+  h.controller.show({ ...confirmed, ...changes });
+  assert.equal(h.countdowns.slice(-1)[0], null);
+  queued();
+  h.clock.advance(5000);
+  assert.deepEqual(h.dismissals, []);
+}
 
 // Removing the timer, starting it before copy succeeds, or passing a different
 // failure generation must break this user-visible acknowledgement contract.

@@ -74,8 +74,8 @@ struct SyntheticDesktop {
     cancelled: bool, cancel_at: Option<u64>, backup_wait: u64,
     backup_failure: bool, restore_failure: bool, keys_held: bool,
     copy_at: Option<u64>, copy_on_settle: bool, ownership_lost: bool,
-    retained: bool, published_text: String,
-    settle_wait: u64, events: Vec<(&'static str, &'static str)>,
+    retained: bool, early_copy_failure: bool, published_text: String,
+    settle_wait: u64, events: Vec<(&'static str, &'static str, bool)>,
     preflight_wait: u64,
     begin_lock_wait: u64,
     prerendered_before_inject: bool,
@@ -132,10 +132,10 @@ impl FakeClipboard {
 }
 #[derive(Clone)]
 struct AppHandle { settings: Settings, enigo: Arc<input::EnigoState>, lock_barrier: Option<Arc<std::sync::Barrier>> }
-struct PasteErrorEvent { code: &'static str }
+struct PasteErrorEvent { code: &'static str, clipboard_copied: bool }
 impl AppHandle {
     fn emit(&self, event: &'static str, payload: PasteErrorEvent) -> Result<(), ()> {
-        DESKTOP.with(|s| s.borrow_mut().events.push((event, payload.code))); Ok(())
+        DESKTOP.with(|s| s.borrow_mut().events.push((event, payload.code, payload.clipboard_copied))); Ok(())
     }
     fn clipboard(&self) -> FakeClipboard { FakeClipboard }
     fn try_state<T: 'static>(&self) -> Option<&T> {
@@ -258,6 +258,7 @@ mod protected_paste {
         let _ = baseline.snapshot_len;
         DESKTOP.with(|s| {
             let mut s = s.borrow_mut();
+            if s.early_copy_failure { return Err("manual_paste_clipboard_busy"); }
             if s.ownership_lost || s.clipboard != expected {
                 return Ok(false);
             }
@@ -343,13 +344,15 @@ mod protected_paste {
         }
         pub(super) fn run_with_preflight(text: &str, preflight: impl FnMut() -> Result<(), String>, inject: impl FnOnce() -> Result<(), String>,
             cancelled: impl Fn() -> bool, copy: bool) -> Result<bool, String> {
-            run_with_preflight_and_retention(text, preflight, inject, cancelled, Retention::from_copy_flag(copy))
+            run_with_preflight_and_retention(text, preflight, inject, cancelled, Retention::from_copy_flag(copy), &mut false)
         }
         pub(super) fn run_with_preflight_and_retention(text: &str, preflight: impl FnMut() -> Result<(), String>, inject: impl FnOnce() -> Result<(), String>,
-            cancelled: impl Fn() -> bool, retention: Retention) -> Result<bool, String> {
+            cancelled: impl Fn() -> bool, retention: Retention, clipboard_copied: &mut bool) -> Result<bool, String> {
             DESKTOP.with(|s| s.borrow_mut().protected_calls += 1);
             let mut provider = FakeProvider { original: String::new(), text: String::new(), began: 0, injected_at: None };
-            crate::protected_policy::transact_with_preflight_and_retention(&mut provider, text, preflight, inject, cancelled, retention)
+            let result = crate::protected_policy::transact_with_preflight_and_retention(&mut provider, text, preflight, inject, cancelled, retention);
+            *clipboard_copied = DESKTOP.with(|s| s.borrow().retained);
+            result
         }
     }
     // REAL_AUTOMATIC_WRAPPER
@@ -361,10 +364,13 @@ SAFE_TESTS = r'''
 #[cfg(test)]
 mod automatic_tests {
     use super::*;
+    fn automatic_submission(text: String, app: AppHandle, cancelled: impl Fn() -> bool) -> Result<Submission, String> {
+        super::paste_cancellable(text, app, cancelled).map_err(|failure| failure.code)
+    }
     // Older local-path assertions use a boolean. Production returns evidence;
     // retain those assertions while testing the real coordinator unchanged.
     fn paste_cancellable(text: String, app: AppHandle, cancelled: impl Fn() -> bool) -> Result<bool, String> {
-        super::paste_cancellable(text, app, cancelled).map(|e| e != Submission::Cancelled)
+        automatic_submission(text, app, cancelled).map(|e| e != Submission::Cancelled)
     }
     fn app(delay: u64, method: PasteMethod, copy: bool) -> AppHandle {
         DESKTOP.with(|s| *s.borrow_mut() = SyntheticDesktop {
@@ -379,7 +385,7 @@ mod automatic_tests {
     fn mstsc_unicode_body_bypasses_the_observed_lossy_clipboard_boundary() {
         let app = app(100, PasteMethod::CtrlV, false);
         DESKTOP.with(|s| s.borrow_mut().rdp = true);
-        assert_eq!(super::paste_cancellable("轻述远程输入测试 RDP T1".into(), app, cancelled), Ok(Submission::UnicodeSubmitted));
+        assert_eq!(automatic_submission("轻述远程输入测试 RDP T1".into(), app, cancelled), Ok(Submission::UnicodeSubmitted));
         DESKTOP.with(|s| { let s = s.borrow();
             assert_eq!(s.received, ["轻述远程输入测试 RDP T1"]);
             assert_eq!(s.protected_calls, 0);
@@ -404,7 +410,7 @@ mod automatic_tests {
     fn multiline_list_pastes_locally_and_refuses_unsafe_mstsc_return_injection() {
         let local = app(100, PasteMethod::CtrlV, false);
         assert_eq!(
-            super::paste_cancellable("重点：\r\n1. 第一项\r\n2. 第二项\r\n".into(), local, cancelled),
+            automatic_submission("重点：\r\n1. 第一项\r\n2. 第二项\r\n".into(), local, cancelled),
             Ok(Submission::ClipboardReadObserved)
         );
         DESKTOP.with(|s| {
@@ -424,7 +430,7 @@ mod automatic_tests {
     fn mstsc_cancel_during_preflight_has_no_input_or_clipboard_effect() {
         let app = app(100, PasteMethod::CtrlV, false);
         DESKTOP.with(|s| { let mut s=s.borrow_mut(); s.rdp=true; s.preflight_wait=60; s.cancel_at=Some(30); });
-        assert_eq!(super::paste_cancellable("中".into(),app,cancelled),Ok(Submission::Cancelled));
+        assert_eq!(automatic_submission("中".into(),app,cancelled),Ok(Submission::Cancelled));
         DESKTOP.with(|s| { let s=s.borrow(); assert_eq!((s.unicode_calls,s.protected_calls,s.legacy_writes),(0,0,0));
             assert!(s.received.is_empty()); assert!(s.writes.is_empty()); });
     }
@@ -432,7 +438,7 @@ mod automatic_tests {
     fn mstsc_large_text_refuses_before_any_submission_without_clipboard_fallback() {
         let app = app(100, PasteMethod::CtrlV, false);
         DESKTOP.with(|s| s.borrow_mut().rdp=true);
-        assert_eq!(super::paste_cancellable("中".repeat(4097),app,cancelled),Err("rdp_input_too_long".into()));
+        assert_eq!(automatic_submission("中".repeat(4097),app,cancelled),Err("rdp_input_too_long".into()));
         DESKTOP.with(|s| { let s=s.borrow(); assert_eq!((s.unicode_calls,s.protected_calls,s.legacy_writes),(0,0,0));
             assert!(s.chord_times.is_empty()); });
     }
@@ -440,7 +446,7 @@ mod automatic_tests {
     fn mstsc_higher_plane_body_is_retained_for_copy_without_partial_prefix_or_fallback() {
         let app = app(100, PasteMethod::CtrlV, true);
         DESKTOP.with(|s| s.borrow_mut().rdp=true);
-        assert_eq!(super::paste_cancellable("中文😀𠀀 END".into(),app,cancelled),Err("rdp_input_unsupported_text".into()));
+        assert_eq!(automatic_submission("中文😀𠀀 END".into(),app,cancelled),Err("rdp_input_unsupported_text".into()));
         DESKTOP.with(|s| { let s=s.borrow(); assert_eq!((s.unicode_calls,s.protected_calls,s.legacy_writes),(0,0,0));
             assert!(s.received.is_empty()); assert!(s.writes.is_empty()); assert!(s.chord_times.is_empty());
             assert_eq!(s.clipboard,"synthetic-previous-transcript"); });
@@ -456,22 +462,22 @@ mod automatic_tests {
     #[test]
     fn compatibility_guard_keeps_local_higher_plane_text_and_remote_emoji_working() {
         let local=app(100,PasteMethod::CtrlV,false);
-        assert_eq!(super::paste_cancellable("中文😀𠀀 END".into(),local,cancelled),Ok(Submission::ClipboardReadObserved));
+        assert_eq!(automatic_submission("中文😀𠀀 END".into(),local,cancelled),Ok(Submission::ClipboardReadObserved));
         DESKTOP.with(|s| { let s=s.borrow(); assert_eq!(s.received,["中文😀𠀀 END"]);
             assert_eq!((s.protected_calls,s.unicode_calls),(1,0)); });
         let remote=app(100,PasteMethod::CtrlV,false);
         DESKTOP.with(|s| s.borrow_mut().rdp=true);
-        assert_eq!(super::paste_cancellable("中文😀 END".into(),remote,cancelled),Ok(Submission::UnicodeSubmitted));
+        assert_eq!(automatic_submission("中文😀 END".into(),remote,cancelled),Ok(Submission::UnicodeSubmitted));
         DESKTOP.with(|s| { let s=s.borrow(); assert_eq!(s.received,["中文😀 END"]);
             assert_eq!((s.protected_calls,s.unicode_calls,s.legacy_writes),(0,1,0)); });
     }
     #[test]
     fn local_receipt_and_mstsc_disabled_mode_keep_distinct_evidence() {
         let local=app(100,PasteMethod::CtrlV,false);
-        assert_eq!(super::paste_cancellable("中".into(),local,cancelled),Ok(Submission::ClipboardReadObserved));
+        assert_eq!(automatic_submission("中".into(),local,cancelled),Ok(Submission::ClipboardReadObserved));
         let remote=app(100,PasteMethod::None,false);
         DESKTOP.with(|s| s.borrow_mut().rdp=true);
-        assert_eq!(super::paste_cancellable("中".into(),remote,cancelled),Err("automatic_paste_disabled".into()));
+        assert_eq!(automatic_submission("中".into(),remote,cancelled),Err("automatic_paste_disabled".into()));
         DESKTOP.with(|s| assert_eq!(s.borrow().unicode_calls,0));
     }
     #[test]
@@ -646,13 +652,13 @@ mod automatic_tests {
             "automatic_paste_unconfirmed",
             "private synthetic detail",
         ] {
-            emit_paste_error(&app, error);
+            emit_paste_error(&app, error, error == "automatic_paste_unconfirmed");
         }
         DESKTOP.with(|s| assert_eq!(s.borrow().events, vec![
-            ("paste-error", "clipboard_busy"),
-            ("paste-error", "clipboard_busy"),
-            ("paste-error", "clipboard_restore_failed"),
-            ("paste-error", "input_unconfirmed"), ("paste-error", "failed")]));
+            ("paste-error", "clipboard_busy", false),
+            ("paste-error", "clipboard_busy", false),
+            ("paste-error", "clipboard_restore_failed", false),
+            ("paste-error", "input_unconfirmed", true), ("paste-error", "failed", false)]));
     }
     #[test]
     fn automatic_and_manual_shortcut_recover_from_monitor_prerender_and_refresh_expired_token() {
@@ -667,7 +673,7 @@ mod automatic_tests {
             if manual {
                 assert_eq!(paste_latest_preserving_clipboard("synthetic-current".into(), handle, cancelled), Ok(true));
             } else {
-                assert_eq!(super::paste_cancellable("synthetic-current".into(), handle, cancelled), Ok(Submission::ClipboardReadObserved));
+                assert_eq!(automatic_submission("synthetic-current".into(), handle, cancelled), Ok(Submission::ClipboardReadObserved));
             }
             DESKTOP.with(|s| {
                 let s = s.borrow();
@@ -688,7 +694,7 @@ mod automatic_tests {
             let rejected = if manual {
                 paste_latest_preserving_clipboard("synthetic-current".into(), handle, cancelled).err()
             } else {
-                super::paste_cancellable("synthetic-current".into(), handle, cancelled).err()
+                automatic_submission("synthetic-current".into(), handle, cancelled).err()
             };
             assert_eq!(rejected, Some("manual_paste_clipboard_changed".into()));
             DESKTOP.with(|s| {
@@ -720,7 +726,7 @@ mod automatic_tests {
         // 1. Local & MSTSC automatic paste success: restores/preserves original clipboard.
         let ok_local = app_failure_policy(100);
         assert_eq!(
-            super::paste_cancellable("synthetic-current".into(), ok_local, cancelled),
+            automatic_submission("synthetic-current".into(), ok_local, cancelled),
             Ok(Submission::ClipboardReadObserved)
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-previous-transcript"));
@@ -728,7 +734,7 @@ mod automatic_tests {
         let ok_rdp = app_failure_policy(100);
         DESKTOP.with(|s| s.borrow_mut().rdp = true);
         assert_eq!(
-            super::paste_cancellable("synthetic-current".into(), ok_rdp, cancelled),
+            automatic_submission("synthetic-current".into(), ok_rdp, cancelled),
             Ok(Submission::UnicodeSubmitted)
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-previous-transcript"));
@@ -739,7 +745,7 @@ mod automatic_tests {
         DESKTOP.with(|s| s.borrow_mut().keys_held = true);
         assert_eq!(
             super::paste_cancellable("synthetic-current".into(), held, cancelled),
-            Err("keys_held".into())
+            Err(PasteFailure { code: "keys_held".into(), clipboard_copied: true })
         );
         DESKTOP.with(|s| {
             let s = s.borrow();
@@ -751,7 +757,7 @@ mod automatic_tests {
         DESKTOP.with(|s| s.borrow_mut().rdp_target_error = Some("input_target_unavailable"));
         assert_eq!(
             super::paste_cancellable("synthetic-current".into(), no_target, cancelled),
-            Err("input_target_unavailable".into())
+            Err(PasteFailure { code: "input_target_unavailable".into(), clipboard_copied: true })
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-current"));
 
@@ -759,18 +765,30 @@ mod automatic_tests {
         DESKTOP.with(|s| s.borrow_mut().rdp = true);
         assert_eq!(
             super::paste_cancellable("中".repeat(4097), rdp_long, cancelled),
-            Err("rdp_input_too_long".into())
+            Err(PasteFailure { code: "rdp_input_too_long".into(), clipboard_copied: true })
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "中".repeat(4097)));
 
         let unconfirmed = app_failure_policy(5000);
         assert_eq!(
             super::paste_cancellable("synthetic-current".into(), unconfirmed, cancelled),
-            Err("automatic_paste_unconfirmed".into())
+            Err(PasteFailure { code: "automatic_paste_unconfirmed".into(), clipboard_copied: true })
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-current"));
 
         // 3. Concurrent user Ctrl+C during keys_held wait or inside transaction NEVER gets overwritten.
+        let unavailable_clipboard = app_failure_policy(100);
+        DESKTOP.with(|s| {
+            let mut s = s.borrow_mut();
+            s.keys_held = true;
+            s.early_copy_failure = true;
+        });
+        assert_eq!(
+            super::paste_cancellable("synthetic-current".into(), unavailable_clipboard, cancelled),
+            Err(PasteFailure { code: "keys_held".into(), clipboard_copied: false }),
+        );
+        DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-previous-transcript"));
+
         let held_with_copy = app_failure_policy(100);
         DESKTOP.with(|s| {
             let mut s = s.borrow_mut();
@@ -779,7 +797,7 @@ mod automatic_tests {
         });
         assert_eq!(
             super::paste_cancellable("synthetic-current".into(), held_with_copy, cancelled),
-            Err("keys_held".into())
+            Err(PasteFailure { code: "keys_held".into(), clipboard_copied: false })
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-new-user-copy"));
 
@@ -791,7 +809,7 @@ mod automatic_tests {
         });
         assert_eq!(
             super::paste_cancellable("synthetic-current".into(), tx_copy, cancelled),
-            Err("manual_paste_clipboard_changed".into())
+            Err(PasteFailure { code: "manual_paste_clipboard_changed".into(), clipboard_copied: false })
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-new-user-copy"));
 
@@ -803,7 +821,7 @@ mod automatic_tests {
             s.cancel_at = Some(100);
         });
         assert_eq!(
-            super::paste_cancellable("synthetic-current".into(), held_cancelled, cancelled),
+            automatic_submission("synthetic-current".into(), held_cancelled, cancelled),
             Ok(Submission::Cancelled)
         );
         DESKTOP.with(|s| assert_eq!(s.borrow().clipboard, "synthetic-previous-transcript"));
@@ -976,8 +994,8 @@ def main() -> int:
     safe_adapters = ""
     if not baseline:
         actions = (source / "actions.rs").read_text(encoding="utf-8")
-        assert actions.count("emit_paste_error(&ah_clone, &e)") == 3
-        assert actions.count("emit_paste_error(&ah, &e)") == 1
+        assert actions.count("emit_paste_error(&ah_clone, &e.code, e.clipboard_copied)") == 3
+        assert actions.count("emit_paste_error(&ah, &e, false)") == 1
         assert 'emit("paste-error", ())' not in actions
         windows_adapter = (source / "protected_paste_windows.rs").read_text(encoding="utf-8")
         locked_settlement = windows_adapter[windows_adapter.index("impl WinClipboard {\n    fn settle("):]
@@ -1008,7 +1026,7 @@ def main() -> int:
                 "crate::protected_policy::transact_with_preflight_and_retention(&mut provider, text, preflight, inject, cancelled, retention)",
                 "crate::protected_policy::transact_with_retention(&mut provider, text, || { preflight()?; inject() }, cancelled, retention == Retention::CopyOnSuccess)")
     harness = (ADAPTERS + f'\n#[path = "{delivery}"] mod paste_delivery;\n'
-               + 'use paste_delivery::{clipboard_submission, Submission};\n'
+               + 'use paste_delivery::{clipboard_submission, PasteFailure, Submission};\n'
                + '\n'.join(functions["settings.rs"])
                + '\n'.join(functions["dictation_lifecycle.rs"])
                + '\nmod input { use super::*; pub struct EnigoState(pub Mutex<Enigo>);\n'

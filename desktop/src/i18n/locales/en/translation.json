@@ -1147,6 +1147,14 @@
       }
     },
     "autoPaste": {
+      "blockedAndCopied": {
+        "title": "Text was not inserted",
+        "description": "The result was copied to your clipboard."
+      },
+      "uncertainAndCopied": {
+        "title": "Input is unconfirmed",
+        "description": "The result was copied to your clipboard. Check the input field before pasting to avoid duplicates."
+      },
       "clipboard_busy": {
         "title": "Clipboard is busy",
         "description": "Another app is holding the clipboard, so no text was inserted. Place the cursor in the target field and try your manual paste shortcut shortly, or copy the result."
