@@ -20,6 +20,7 @@ import {
 } from "@/lib/cloudGateway";
 import { dictationApi, type CloudStatus } from "@/lib/dictationApi";
 import { SnapshotGuard } from "@/lib/dictationState";
+import homeBanner from "@/assets/home-banner.webp";
 
 type DictationState =
   | "idle"
@@ -167,10 +168,20 @@ export const DictationStatus = ({ atTop }: { atTop: boolean }) => {
     !cloudGatewayActive &&
     config?.mode === "claude" &&
     paused;
-  const Container = atTop ? "div" : "footer";
+  const Container = atTop ? "header" : "footer";
   return (
-    <Container className={atTop ? "qs-status-header" : "qs-status-footer"}>
-      <div className="qs-page qs-status-inner">
+    <Container className={atTop ? "qs-home-header" : "qs-status-footer"}>
+      <div
+        className={atTop ? "qs-page qs-home-hero" : "qs-page qs-status-inner"}
+      >
+        {atTop && (
+          <>
+            <div className="qs-hero-media" aria-hidden="true">
+              <img src={homeBanner} alt="" />
+            </div>
+            <h1>{t("dictation.nav.history")}</h1>
+          </>
+        )}
         <div className="qs-status-line">
           <div className="qs-status-mode" role="status" aria-live="polite">
             {busy ? (

@@ -211,8 +211,10 @@ function App() {
           activeSection={currentSection}
           onSectionChange={setCurrentSection}
         />
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          {currentSection !== "meetings" && (
+        <main
+          className={`flex-1 min-w-0 flex flex-col overflow-hidden${statusAtTop ? " qs-home-active" : ""}`}
+        >
+          {!statusAtTop && currentSection !== "meetings" && (
             <header key="title" className="qs-page-header shrink-0">
               <h1 className="qs-page font-semibold text-2xl">
                 {t(SECTIONS_CONFIG[currentSection].labelKey)}
@@ -249,17 +251,29 @@ function App() {
                 </div>
               </div>
             )}
-            {Object.entries(SECTIONS_CONFIG).map(([id, section]) => {
-              const Section = section.component;
+            {(Object.keys(SECTIONS_CONFIG) as SidebarSection[]).map((id) => {
+              const Section =
+                id === "history" ? null : SECTIONS_CONFIG[id].component;
               return (
                 <div
                   key={id}
                   hidden={currentSection !== id}
                   className={
-                    id === "meetings" ? "qs-meeting-section" : undefined
+                    id === "meetings"
+                      ? "qs-meeting-section"
+                      : id === "history"
+                        ? "qs-history-section"
+                        : undefined
                   }
                 >
-                  <Section />
+                  {Section ? (
+                    <Section />
+                  ) : (
+                    <SECTIONS_CONFIG.history.component
+                      active={statusAtTop}
+                      onOpenUsage={() => setCurrentSection("usage")}
+                    />
+                  )}
                 </div>
               );
             })}

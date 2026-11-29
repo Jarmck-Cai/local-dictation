@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   BookOpen,
   ChartNoAxesCombined,
   NotebookPen,
+  PanelLeft,
   Settings2,
   UsersRound,
 } from "lucide-react";
@@ -68,6 +70,10 @@ export const Sidebar = ({
   onSectionChange: (section: SidebarSection) => void;
 }) => {
   const { t } = useTranslation();
+  const [collapsed, setCollapsed] = useState(false);
+  const toggleLabel = t(
+    collapsed ? "dictation.expandSidebar" : "dictation.collapseSidebar",
+  );
   const item = (id: SidebarSection) => {
     const section = SECTIONS_CONFIG[id];
     const Icon = section.icon;
@@ -76,6 +82,7 @@ export const Sidebar = ({
         type="button"
         key={id}
         aria-label={t(section.labelKey)}
+        title={t(section.labelKey)}
         aria-current={activeSection === id ? "page" : undefined}
         className={`qs-nav ${activeSection === id ? "qs-nav-active" : ""}`}
         onClick={() => onSectionChange(id)}
@@ -86,10 +93,20 @@ export const Sidebar = ({
     );
   };
   return (
-    <aside className="qs-sidebar">
+    <aside className="qs-sidebar" data-collapsed={collapsed}>
       <div className="qs-brand">
         <QingshuLogo size={37} />
         <span>{t("dictation.productName")}</span>
+        <button
+          type="button"
+          className="qs-info qs-sidebar-toggle"
+          aria-label={toggleLabel}
+          aria-expanded={!collapsed}
+          title={toggleLabel}
+          onClick={() => setCollapsed((value) => !value)}
+        >
+          <PanelLeft size={15} aria-hidden="true" />
+        </button>
       </div>
       <nav aria-label={t("dictation.navigation")} className="space-y-1.5">
         {(["history", "meetings", "vocabulary", "usage"] as const).map(item)}
