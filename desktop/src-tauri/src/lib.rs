@@ -713,8 +713,6 @@ pub fn run(cli_args: CliArgs) {
             meetings::commands::meeting_export,
             dictation_cleanup::get_dictation_config,
             dictation_cleanup::save_dictation_config,
-            dictation_cleanup::set_claude_api_key,
-            dictation_cleanup::clear_claude_api_key,
             dictation_cleanup::get_dictation_cloud_status,
             dictation_cleanup::set_dictation_cloud_paused,
             dictation_cleanup::toggle_dictation_cloud,
@@ -876,7 +874,7 @@ pub fn run(cli_args: CliArgs) {
 
     // The headless path must run as its own instance (see the single-instance
     // note below), not forward to an already-running app.
-    let maintenance_mode = cli_args.cleanup_only || cli_args.import_key_file.is_some();
+    let maintenance_mode = cli_args.cleanup_only;
     let headless_mode = maintenance_mode
         || cli_args.transcribe_file.is_some()
         || cli_args.list_devices
@@ -998,11 +996,7 @@ pub fn run(cli_args: CliArgs) {
 
             // Maintenance runs before model setup and never opens the history
             // database: the scheduled invocation is strictly audio expiry.
-            // A key file is read only when explicitly supplied by CLI.
             if maintenance_mode {
-                let imported = cli_args.import_key_file.as_ref().map(|path| {
-                    dictation_cleanup::import_validation_key(app.handle(), path).is_ok()
-                });
                 let cleaned = crate::portable::app_data_dir(app.handle())
                     .ok()
                     .and_then(|root| {
@@ -1015,12 +1009,12 @@ pub fn run(cli_args: CliArgs) {
                 let meeting_cleaned=crate::portable::app_data_dir(app.handle()).ok()
                     .is_some_and(|root|meetings::commands::prune_data_root(&root).is_ok());
                 if let Some(path) = &cli_args.maintenance_report {
-                    let report = serde_json::json!({"key_imported": imported, "audio_cleanup_ok": cleaned, "meeting_cleanup_ok":meeting_cleaned});
+                    let report = serde_json::json!({"key_imported": null, "audio_cleanup_ok": cleaned, "meeting_cleanup_ok":meeting_cleaned});
                     if let Ok(body) = serde_json::to_vec_pretty(&report) {
                         let _ = std::fs::write(path, body);
                     }
                 }
-                std::process::exit(if imported != Some(false) && cleaned && meeting_cleaned { 0 } else { 1 });
+                std::process::exit(if cleaned && meeting_cleaned { 0 } else { 1 });
             }
 
             // Configure before any VAD/ASR session is constructed. Shared pools

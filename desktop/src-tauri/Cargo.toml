@@ -1,6 +1,6 @@
 [package]
 name = "handy"
-version = "0.1.13"
+version = "0.1.14-beta.1"
 description = "Qingshu - Windows voice input"
 authors = ["cjpais"]
 edition = "2021"

@@ -145,7 +145,7 @@ export const DictationStatus = ({ atTop }: { atTop: boolean }) => {
     ? t("dictation.footer.cloudGatewayMode")
     : !config
       ? t("dictation.footer.modeUnavailable")
-      : config.mode === "claude" && paused
+      : config.mode === "cloud" && paused
         ? t("dictation.footer.cloudPaused")
         : config.mode === "off"
           ? t("dictation.cleanup.hints.off")
@@ -163,11 +163,7 @@ export const DictationStatus = ({ atTop }: { atTop: boolean }) => {
         )
       : footerMode;
   const showCleanupPause =
-    atTop &&
-    gateway &&
-    !cloudGatewayActive &&
-    config?.mode === "claude" &&
-    paused;
+    atTop && Boolean(gateway) && config?.mode === "cloud" && paused;
   const Container = atTop ? "header" : "footer";
   return (
     <Container className={atTop ? "qs-home-header" : "qs-status-footer"}>
@@ -242,11 +238,9 @@ export const DictationStatus = ({ atTop }: { atTop: boolean }) => {
             )}
           </p>
           <p>
-            {cloudGatewayActive
-              ? t("dictation.footer.dataModes.cloudGateway")
-              : config
-                ? t(`dictation.footer.dataModes.${config.mode}`)
-                : t("dictation.footer.modeUnavailable")}
+            {config
+              ? t(`dictation.footer.dataModes.${config.mode}`)
+              : t("dictation.footer.modeUnavailable")}
           </p>
           <p>{t("dictation.retention")}</p>
           <p>{t("dictation.status.currentCursor")}</p>

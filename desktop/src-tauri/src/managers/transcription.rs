@@ -1516,7 +1516,12 @@ impl TranscriptionManager {
             }
         };
 
-        let settings = get_settings(&self.app_handle);
+        let mut settings = get_settings(&self.app_handle);
+        settings.custom_words = crate::cloud_gateway::effective_custom_words(
+            &self.app_handle,
+            &settings.gateway_url,
+            settings.custom_words,
+        );
         // Streaming models do not receive a decode prompt, so custom words
         // always go through the shared fuzzy post-correction path.
         let filtered = post_process_transcription_text(
@@ -1629,7 +1634,14 @@ impl TranscriptionManager {
         }
 
         // Get current settings for configuration
-        let settings = settings_for_transcription(&get_settings(&self.app_handle), purpose);
+        let mut settings = settings_for_transcription(&get_settings(&self.app_handle), purpose);
+        if purpose == TranscriptionPurpose::Dictation {
+            settings.custom_words = crate::cloud_gateway::effective_custom_words(
+                &self.app_handle,
+                &settings.gateway_url,
+                settings.custom_words,
+            );
+        }
 
         // Validate selected language against the model's supported languages.
         // If the language isn't supported, fall back to "auto" to prevent errors.

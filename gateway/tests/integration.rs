@@ -1,5 +1,5 @@
 //! End-to-end integration tests for `local-dictation-gateway` using local mock
-//! OpenAI and Anthropic servers (zero external network calls, zero secrets).
+//! OpenAI server (zero external network calls, zero secrets).
 
 use axum::extract::ws::{Message as AxumMessage, WebSocketUpgrade};
 use axum::extract::{Multipart, Query, State as AxumState};
@@ -25,6 +25,50 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
 
+#[tokio::test]
+async fn cleanup_endpoint_authenticates_before_rejecting_payloads() {
+    let log = Arc::new(Mutex::new(MockUpstreamLog::default()));
+    let upstream_url = spawn_mock_upstreams(log).await;
+    let gateway_url = spawn_gateway(&upstream_url, "gpt-transcribe", 1_500).await;
+    let endpoint = format!("{gateway_url}/v1/cleanup");
+    let client = reqwest::Client::new();
+    let malformed = "{\"raw_text\":\"sensitive test text\",\"strength\":\"invalid\"}";
+    let unauthorized = client
+        .post(&endpoint)
+        .header("content-type", "application/json")
+        .body(malformed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    let invalid = client
+        .post(&endpoint)
+        .bearer_auth("qsgw_desktop_test_token_12345")
+        .header("content-type", "application/json")
+        .body(malformed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap(),
+        json!({"error": "invalid_cleanup_payload"})
+    );
+
+    let oversized = client
+        .post(&endpoint)
+        .bearer_auth("qsgw_desktop_test_token_12345")
+        .json(&json!({"raw_text": "x".repeat(256 * 1024)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        oversized.json::<Value>().await.unwrap(),
+        json!({"error": "cleanup_payload_too_large"})
+    );
+}
+
 #[derive(Default)]
 struct MockUpstreamLog {
     openai_models: Vec<String>,
@@ -32,14 +76,19 @@ struct MockUpstreamLog {
     openai_languages: Vec<String>,
     openai_prompts: Vec<String>,
     openai_singular_language: Vec<String>,
-    anthropic_system_prompts: Vec<String>,
-    anthropic_user_messages: Vec<String>,
-    anthropic_delay_ms: u64,
+    cleanup_requests: Vec<Value>,
+    cleanup_delay_ms: u64,
+    cleanup_requested: Arc<Notify>,
+    cleanup_reply: Option<(StatusCode, Value)>,
     openai_reply_text: String,
     realtime_sessions: usize,
     realtime_commits: usize,
     realtime_closed: Arc<Notify>,
-    anthropic_reply_text: String,
+    realtime_configured: Arc<Notify>,
+    realtime_allow_ready: Option<Arc<Notify>>,
+    realtime_committed: Arc<Notify>,
+    realtime_allow_final: Option<Arc<Notify>>,
+    cleanup_reply_text: String,
 }
 
 async fn spawn_mock_upstreams(state: Arc<Mutex<MockUpstreamLog>>) -> String {
@@ -53,10 +102,16 @@ async fn spawn_mock_upstreams(state: Arc<Mutex<MockUpstreamLog>>) -> String {
                  ws: WebSocketUpgrade| async move {
                     assert_eq!(headers["authorization"], "Bearer mock-openai-key-for-testing");
                     assert_eq!(query.get("intent").map(String::as_str), Some("transcription"));
-                    let closed = {
+                    let (closed, configured, allow_ready, committed, allow_final) = {
                         let mut state = log.lock().unwrap();
                         state.realtime_sessions += 1;
-                        state.realtime_closed.clone()
+                        (
+                            state.realtime_closed.clone(),
+                            state.realtime_configured.clone(),
+                            state.realtime_allow_ready.clone(),
+                            state.realtime_committed.clone(),
+                            state.realtime_allow_final.clone(),
+                        )
                     };
                     ws.on_upgrade(move |mut socket| async move {
                         let AxumMessage::Text(config) = socket.recv().await.unwrap().unwrap() else {
@@ -77,6 +132,10 @@ async fn spawn_mock_upstreams(state: Arc<Mutex<MockUpstreamLog>>) -> String {
                                 .is_err(),
                             "the gateway must wait for session.updated before forwarding audio"
                         );
+                        configured.notify_one();
+                        if let Some(allow_ready) = allow_ready {
+                            allow_ready.notified().await;
+                        }
                         let update = json!({"type": "session.updated", "session": config["session"]});
                         socket.send(AxumMessage::Text(update.to_string().into())).await.unwrap();
                         let mut audio = Vec::new();
@@ -99,6 +158,10 @@ async fn spawn_mock_upstreams(state: Arc<Mutex<MockUpstreamLog>>) -> String {
                                 "input_audio_buffer.commit" => {
                                     log.lock().unwrap().realtime_commits += 1;
                                     assert_eq!(audio.len(), 5760, "all audio must arrive before commit");
+                                    committed.notify_one();
+                                    if let Some(allow_final) = allow_final {
+                                        allow_final.notified().await;
+                                    }
                                     for event in [
                                         json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"item_test","content_index":0,"transcript":"Rust 网关"}),
                                         json!({"type":"conversation.item.input_audio_transcription.completed","item_id":"item_other","content_index":0,"transcript":"Unrelated"}),
@@ -173,47 +236,25 @@ async fn spawn_mock_upstreams(state: Arc<Mutex<MockUpstreamLog>>) -> String {
             ),
         )
         .route(
-            "/v1/messages",
+            "/v1/responses",
             post(
                 |AxumState(log): AxumState<Arc<Mutex<MockUpstreamLog>>>,
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
-                    let key = headers
-                        .get("x-api-key")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    if key != "mock-anthropic-key-for-testing" {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            Json(json!({"error": "bad anthropic key"})),
-                        );
-                    }
-                    let (delay_ms, reply) = {
+                    assert_eq!(headers["authorization"], "Bearer mock-openai-key-for-testing");
+                    let (delay_ms, status, reply) = {
                         let mut guard = log.lock().unwrap();
-                        if let Some(sys) = body.get("system").and_then(Value::as_str) {
-                            guard.anthropic_system_prompts.push(sys.to_string());
-                        }
-                        if let Some(user_msg) = body
-                            .get("messages")
-                            .and_then(Value::as_array)
-                            .and_then(|arr| arr.first())
-                            .and_then(|m| m.get("content"))
-                            .and_then(Value::as_str)
-                        {
-                            guard.anthropic_user_messages.push(user_msg.to_string());
-                        }
-                        (guard.anthropic_delay_ms, guard.anthropic_reply_text.clone())
+                        guard.cleanup_requests.push(body);
+                        guard.cleanup_requested.notify_one();
+                        let (status, reply) = guard.cleanup_reply.clone().unwrap_or_else(|| {
+                            (StatusCode::OK, completed_cleanup(&guard.cleanup_reply_text))
+                        });
+                        (guard.cleanup_delay_ms, status, reply)
                     };
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "stop_reason": "end_turn",
-                            "content": [{"type": "text", "text": reply}]
-                        })),
-                    )
+                    (status, Json(reply))
                 },
             ),
         )
@@ -225,6 +266,18 @@ async fn spawn_mock_upstreams(state: Arc<Mutex<MockUpstreamLog>>) -> String {
         axum::serve(listener, router).await.unwrap();
     });
     format!("http://{addr}")
+}
+
+fn completed_cleanup(reply: &str) -> Value {
+    json!({
+        "status": "completed",
+        "output": [{
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": reply}],
+        }],
+    })
 }
 
 fn minimal_wav_bytes() -> Vec<u8> {
@@ -252,6 +305,21 @@ fn minimal_wav_bytes() -> Vec<u8> {
 }
 
 async fn spawn_gateway(upstream_base: &str, asr_model: &str, cleanup_timeout_ms: u64) -> String {
+    spawn_gateway_with_cleanup_model(
+        upstream_base,
+        asr_model,
+        cleanup_timeout_ms,
+        Some("gpt-6-luna"),
+    )
+    .await
+}
+
+async fn spawn_gateway_with_cleanup_model(
+    upstream_base: &str,
+    asr_model: &str,
+    cleanup_timeout_ms: u64,
+    cleanup_model: Option<&str>,
+) -> String {
     let config = GatewayConfig {
         bind_addr: "127.0.0.1:0".into(),
         db_path: PathBuf::from(":memory:"),
@@ -263,9 +331,7 @@ async fn spawn_gateway(upstream_base: &str, asr_model: &str, cleanup_timeout_ms:
         openai_base_url: format!("{upstream_base}/v1"),
         openai_asr_model: asr_model.to_string(),
         openai_realtime_asr_model: Some("gpt-live-transcribe".into()),
-        anthropic_api_key: SecretString::new("mock-anthropic-key-for-testing"),
-        anthropic_base_url: upstream_base.to_string(),
-        anthropic_cleanup_model: "claude-haiku-5-5".into(),
+        openai_cleanup_model: cleanup_model.map(str::to_owned),
         max_audio_bytes: 1024 * 1024,
         asr_timeout_ms: 5_000,
         cleanup_timeout_ms,
@@ -284,7 +350,7 @@ async fn spawn_gateway(upstream_base: &str, asr_model: &str, cleanup_timeout_ms:
 #[tokio::test]
 async fn realtime_dictation_returns_partial_before_finish_and_cleans_only_the_final() {
     let upstream_log = Arc::new(Mutex::new(MockUpstreamLog {
-        anthropic_reply_text: "Rust 网关。".into(),
+        cleanup_reply_text: "Rust 网关。".into(),
         ..Default::default()
     }));
     let upstream_url = spawn_mock_upstreams(upstream_log.clone()).await;
@@ -310,17 +376,15 @@ async fn realtime_dictation_returns_partial_before_finish_and_cleans_only_the_fi
     // initial audio and returns a useful intermediate result.
     let message = read_test_message(&mut socket).await;
     assert_eq!(message, json!({"type":"partial", "text":"Rust "}));
-    assert!(upstream_log
-        .lock()
-        .unwrap()
-        .anthropic_user_messages
-        .is_empty());
+    assert!(upstream_log.lock().unwrap().cleanup_requests.is_empty());
     socket
         .send(Message::Binary([0xd0, 0x07].repeat(480).into()))
         .await
         .unwrap();
     socket
-        .send(Message::Text(r#"{"type":"finish"}"#.into()))
+        .send(Message::Text(
+            r#"{"type":"finish","cleanup_v1":true}"#.into(),
+        ))
         .await
         .unwrap();
     let final_message = tokio::time::timeout(Duration::from_secs(2), socket.next())
@@ -332,16 +396,33 @@ async fn realtime_dictation_returns_partial_before_finish_and_cleans_only_the_fi
     assert_eq!(response.raw_text, "Rust 网关");
     assert_eq!(response.formatted_text, "Rust 网关。");
     assert!(response.cleanup_applied);
+    let requests = &upstream_log.lock().unwrap().cleanup_requests;
+    assert_eq!(requests.len(), 1);
     assert_eq!(
-        upstream_log.lock().unwrap().anthropic_user_messages,
-        ["Rust 网关"]
+        requests[0]["input"],
+        json!([{"role":"user","content":"Rust 网关"}])
     );
+    assert_eq!(requests[0]["model"], "gpt-6-luna");
+    assert_eq!(requests[0]["store"], false);
+    assert_eq!(requests[0]["reasoning"]["effort"], "none");
 }
 
 type TestStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn authenticated_stream(stream_url: &str) -> TestStream {
+    stream_with_metadata(
+        stream_url,
+        json!({
+            "language": "zh-CN",
+            "hint_terms": ["Rust"],
+            "cleanup_enabled": false,
+        }),
+    )
+    .await
+}
+
+async fn stream_with_metadata(stream_url: &str, metadata: Value) -> TestStream {
     let mut request = stream_url.into_client_request().unwrap();
     request.headers_mut().insert(
         "authorization",
@@ -349,14 +430,13 @@ async fn authenticated_stream(stream_url: &str) -> TestStream {
     );
     let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     socket
-        .send(Message::Text(
-            json!({"language": "zh-CN", "hint_terms": ["Rust"]})
-                .to_string()
-                .into(),
-        ))
+        .send(Message::Text(metadata.to_string().into()))
         .await
         .unwrap();
-    assert_eq!(read_test_message(&mut socket).await["type"], "ready");
+    assert_eq!(
+        read_test_message(&mut socket).await,
+        json!({"type":"ready","cleanup_v1":true})
+    );
     socket
 }
 
@@ -367,6 +447,133 @@ async fn read_test_message(socket: &mut TestStream) -> Value {
         .unwrap()
         .unwrap();
     serde_json::from_str(event.to_text().unwrap()).unwrap()
+}
+
+async fn send_test_audio(socket: &mut TestStream) {
+    for samples in [2400, 480] {
+        socket
+            .send(Message::Binary([0xd0, 0x07].repeat(samples).into()))
+            .await
+            .unwrap();
+    }
+}
+
+async fn send_test_control(socket: &mut TestStream, control: Value) {
+    socket
+        .send(Message::Text(control.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn read_test_final(socket: &mut TestStream) -> DictateResponse {
+    loop {
+        let event = read_test_message(socket).await;
+        if event["type"] != "partial" {
+            return serde_json::from_value(event.clone())
+                .unwrap_or_else(|error| panic!("invalid final response {event}: {error}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn realtime_requires_a_new_client_and_an_explicit_boolean_opt_in_at_finish() {
+    let upstream_log = Arc::new(Mutex::new(MockUpstreamLog::default()));
+    let upstream = spawn_mock_upstreams(upstream_log.clone()).await;
+    let gateway = spawn_gateway(&upstream, "gpt-transcribe", 1_500).await;
+    let stream = format!("{}/v1/dictate/stream", gateway.replace("http://", "ws://"));
+
+    for (old_cleanup_flag, finish) in [
+        (None, json!({"type":"finish"})),
+        (Some(false), json!({"type":"finish"})),
+        (Some(false), json!({"type":"finish", "cleanup_v1":"true"})),
+        (Some(true), json!({"type":"finish", "cleanup_v1":true})),
+    ] {
+        let mut metadata = json!({"language":"zh-CN", "hint_terms":["Rust"]});
+        if let Some(old_cleanup_flag) = old_cleanup_flag {
+            metadata["cleanup_enabled"] = json!(old_cleanup_flag);
+        }
+        let mut socket = stream_with_metadata(&stream, metadata).await;
+        send_test_audio(&mut socket).await;
+        send_test_control(&mut socket, finish).await;
+        let response = read_test_final(&mut socket).await;
+        assert_eq!(response.raw_text, "Rust 网关");
+        assert_eq!(response.raw_text, response.formatted_text);
+        assert!(!response.cleanup_applied);
+        assert_eq!(response.cleanup_ms, 0);
+        assert_eq!(
+            response.fallback_reason.as_deref(),
+            (old_cleanup_flag != Some(false)).then_some("cleanup_not_configured")
+        );
+    }
+    let log = upstream_log.lock().unwrap();
+    assert_eq!(log.realtime_commits, 4);
+    assert!(log.cleanup_requests.is_empty());
+}
+
+#[tokio::test]
+async fn skipping_cleanup_keeps_asr_during_negotiation_and_finalization() {
+    for skip_during_negotiation in [true, false] {
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut log = MockUpstreamLog::default();
+        if skip_during_negotiation {
+            log.realtime_configured = reached.clone();
+            log.realtime_allow_ready = Some(release.clone());
+        } else {
+            log.realtime_committed = reached.clone();
+            log.realtime_allow_final = Some(release.clone());
+        }
+        let log = Arc::new(Mutex::new(log));
+        let upstream = spawn_mock_upstreams(log.clone()).await;
+        let gateway = spawn_gateway(&upstream, "gpt-transcribe", 1_500).await;
+        let stream = format!("{}/v1/dictate/stream", gateway.replace("http://", "ws://"));
+        let mut socket = authenticated_stream(&stream).await;
+        send_test_audio(&mut socket).await;
+        send_test_control(&mut socket, json!({"type":"finish", "cleanup_v1":true})).await;
+        tokio::time::timeout(Duration::from_secs(2), reached.notified())
+            .await
+            .expect("upstream did not reach the selected stage");
+        send_test_control(&mut socket, json!({"type":"skip_cleanup"})).await;
+        release.notify_one();
+        assert_paused_raw(&read_test_final(&mut socket).await);
+        let log = log.lock().unwrap();
+        assert_eq!(log.realtime_commits, 1);
+        assert!(log.cleanup_requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn skipping_an_in_flight_cleanup_returns_raw_over_the_same_socket() {
+    let upstream_log = Arc::new(Mutex::new(MockUpstreamLog {
+        cleanup_delay_ms: 4_000,
+        cleanup_reply_text: "Rust 网关。".into(),
+        ..Default::default()
+    }));
+    let requested = upstream_log.lock().unwrap().cleanup_requested.clone();
+    let upstream = spawn_mock_upstreams(upstream_log.clone()).await;
+    let gateway = spawn_gateway(&upstream, "gpt-transcribe", 3_000).await;
+    let stream = format!("{}/v1/dictate/stream", gateway.replace("http://", "ws://"));
+    let mut socket = authenticated_stream(&stream).await;
+    send_test_audio(&mut socket).await;
+    send_test_control(&mut socket, json!({"type":"finish", "cleanup_v1":true})).await;
+    tokio::time::timeout(Duration::from_secs(2), requested.notified())
+        .await
+        .expect("cleanup must be in flight before pausing");
+    send_test_control(&mut socket, json!({"type":"skip_cleanup"})).await;
+    assert_paused_raw(&read_test_final(&mut socket).await);
+    let log = upstream_log.lock().unwrap();
+    assert_eq!(log.realtime_commits, 1);
+    assert_eq!(log.cleanup_requests.len(), 1);
+}
+
+fn assert_paused_raw(response: &DictateResponse) {
+    assert_eq!(response.raw_text, "Rust 网关");
+    assert_eq!(response.raw_text, response.formatted_text);
+    assert!(!response.cleanup_applied);
+    assert_eq!(
+        response.fallback_reason.as_deref(),
+        Some("cloud_paused_during_cleanup")
+    );
 }
 
 #[tokio::test]
@@ -417,15 +624,14 @@ async fn cancelling_a_realtime_recording_drops_the_upstream_without_committing()
         .expect("cancelling must release the upstream socket promptly");
     let log = upstream_log.lock().unwrap();
     assert_eq!(log.realtime_commits, 0);
-    assert!(log.anthropic_user_messages.is_empty());
+    assert!(log.cleanup_requests.is_empty());
 }
 
 #[tokio::test]
 async fn end_to_end_auth_vocab_sync_dictate_multiline_and_cleanup_fallback() {
     let upstream_log = Arc::new(Mutex::new(MockUpstreamLog {
         openai_reply_text: "嗯今天做三件事 第一 把 SenseVoiceSmall 改成按需懒加载 第二 接入 Oracle 网关 第三 保持预算在 5 美元以内".into(),
-        anthropic_reply_text: "今天做三件事：\n1. 把 SenseVoiceSmall 改成按需懒加载\n2. 接入 Oracle 网关\n3. 保持预算在 5 美元以内".into(),
-        anthropic_delay_ms: 0,
+        cleanup_reply_text: "今天做三件事：\n1. 把 SenseVoiceSmall 改成按需懒加载\n2. 接入 Oracle 网关\n3. 保持预算在 5 美元以内".into(),
         ..Default::default()
     }));
     let upstream_url = spawn_mock_upstreams(upstream_log.clone()).await;
@@ -474,13 +680,14 @@ async fn end_to_end_auth_vocab_sync_dictate_multiline_and_cleanup_fallback() {
         .await
         .unwrap();
     assert!(!status_raw.contains("mock-openai-key"));
-    assert!(!status_raw.contains("mock-anthropic-key"));
     let status: StatusResponse = serde_json::from_str(&status_raw).unwrap();
     assert_eq!(status.device_id, "desktop");
     assert!(status.asr_ready);
-    assert!(status.cleanup_ready);
+    assert!(!status.cleanup_ready);
+    assert!(status.cleanup_model.is_empty());
+    assert!(status.cleanup_configured);
 
-    // 3. Desktop syncs technical vocabulary -> Laptop pulls incrementally -> Laptop dictates and gets Desktop's terms in ASR & Claude!
+    // The laptop receives vocabulary already synced by the desktop.
     let sync_res: VocabularySyncResponse = client
         .post(format!("{gw_url}/v1/vocabulary/sync"))
         .bearer_auth("qsgw_desktop_test_token_12345")
@@ -561,13 +768,24 @@ async fn end_to_end_auth_vocab_sync_dictate_multiline_and_cleanup_fallback() {
         .await
         .unwrap();
 
-    assert!(dictate_res.cleanup_applied);
-    assert_eq!(dictate_res.fallback_reason, None);
+    assert!(!dictate_res.cleanup_applied);
     assert_eq!(
-        dictate_res.formatted_text,
+        dictate_res.fallback_reason.as_deref(),
+        Some("cleanup_not_configured")
+    );
+    assert_eq!(dictate_res.formatted_text, dictate_res.raw_text);
+    assert_eq!(dictate_res.vocabulary_revision, 2);
+    assert!(upstream_log.lock().unwrap().cleanup_requests.is_empty());
+
+    let cleaned = request_cleanup(&client, &gw_url, &dictate_res.raw_text).await;
+    assert!(cleaned.cleanup_applied);
+    assert_eq!(cleaned.asr_ms, 0);
+    assert_eq!(cleaned.fallback_reason, None);
+    assert_eq!(
+        cleaned.formatted_text,
         "今天做三件事：\n1. 把 SenseVoiceSmall 改成按需懒加载\n2. 接入 Oracle 网关\n3. 保持预算在 5 美元以内"
     );
-    assert_eq!(dictate_res.vocabulary_revision, 2);
+    assert_eq!(cleaned.vocabulary_revision, 2);
 
     {
         let log = upstream_log.lock().unwrap();
@@ -578,31 +796,17 @@ async fn end_to_end_auth_vocab_sync_dictate_multiline_and_cleanup_fallback() {
         );
         assert_eq!(log.openai_languages, vec!["zh", "en"]);
         assert!(log.openai_singular_language.is_empty());
-        assert!(log.anthropic_system_prompts[0].contains("SenseVoiceSmall"));
+        let instructions = log.cleanup_requests[0]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("SenseVoiceSmall"));
+        assert!(!instructions.contains("Claude Haiku"));
     }
 
-    // 5. Simulate Anthropic timeout -> graceful fallback returning raw_text!
+    // A slow response falls back to the original transcript.
     {
         let mut log = upstream_log.lock().unwrap();
-        log.anthropic_delay_ms = 2_200; // exceeds 1_500ms gateway cleanup_timeout_ms
+        log.cleanup_delay_ms = 2_200; // exceeds 1_500ms gateway cleanup_timeout_ms
     }
-    let fallback_form = reqwest::multipart::Form::new().part(
-        "audio",
-        reqwest::multipart::Part::bytes(minimal_wav_bytes())
-            .file_name("clip.wav")
-            .mime_str("audio/wav")
-            .unwrap(),
-    );
-    let fallback_res: DictateResponse = client
-        .post(format!("{gw_url}/v1/dictate"))
-        .bearer_auth("qsgw_laptop_test_token_67890")
-        .multipart(fallback_form)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let fallback_res = request_cleanup(&client, &gw_url, &dictate_res.raw_text).await;
     assert!(!fallback_res.cleanup_applied);
     assert_eq!(
         fallback_res.fallback_reason.as_deref(),
@@ -614,11 +818,106 @@ async fn end_to_end_auth_vocab_sync_dictate_multiline_and_cleanup_fallback() {
     );
 }
 
+async fn request_cleanup(client: &reqwest::Client, gateway: &str, text: &str) -> DictateResponse {
+    client
+        .post(format!("{gateway}/v1/cleanup"))
+        .bearer_auth("qsgw_laptop_test_token_67890")
+        .json(&json!({"raw_text":text, "strength":"light", "natural_paragraphs":true, "hint_terms":[]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cleanup_requires_completed_assistant_text_and_never_retries_failed_requests() {
+    let log = Arc::new(Mutex::new(MockUpstreamLog::default()));
+    let upstream = spawn_mock_upstreams(log.clone()).await;
+    let gateway = spawn_gateway(&upstream, "gpt-transcribe", 1_500).await;
+    let client = reqwest::Client::new();
+    let raw = "第一预算  3500 元\n第二周四上线";
+
+    let mut incomplete = completed_cleanup("1. 预算 3500 元\n2. 周四上线");
+    incomplete["status"] = json!("incomplete");
+    let mut incomplete_message = completed_cleanup("1. 预算 3500 元\n2. 周四上线");
+    incomplete_message["output"][0]["status"] = json!("incomplete");
+    let mut refusal = completed_cleanup("1. 预算 3500 元\n2. 周四上线");
+    refusal["output"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"refusal", "refusal":"mock refusal"}));
+
+    for (index, (status, reply, expected_reason)) in [
+        (StatusCode::OK, incomplete, "incomplete_or_refused_response"),
+        (
+            StatusCode::OK,
+            incomplete_message,
+            "incomplete_or_refused_response",
+        ),
+        (StatusCode::OK, refusal, "incomplete_or_refused_response"),
+        (
+            StatusCode::OK,
+            json!({"status":"completed", "output_text":"1. 预算 3500 元\n2. 周四上线"}),
+            "invalid_response",
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error":"secret mock body"}),
+            "cleanup_http_error",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        log.lock().unwrap().cleanup_reply = Some((status, reply));
+        let response = request_cleanup(&client, &gateway, raw).await;
+        assert!(!response.cleanup_applied);
+        assert_eq!(response.asr_ms, 0);
+        assert_eq!(response.raw_text, raw);
+        assert_eq!(response.formatted_text, raw);
+        assert_eq!(response.fallback_reason.as_deref(), Some(expected_reason));
+        assert_eq!(log.lock().unwrap().cleanup_requests.len(), index + 1);
+    }
+}
+
+#[tokio::test]
+async fn cleanup_disabled_on_server_preserves_raw_and_legacy_status_shape() {
+    let log = Arc::new(Mutex::new(MockUpstreamLog::default()));
+    let upstream = spawn_mock_upstreams(log.clone()).await;
+    let gateway = spawn_gateway_with_cleanup_model(&upstream, "gpt-transcribe", 1_500, None).await;
+    let client = reqwest::Client::new();
+    let status: StatusResponse = client
+        .get(format!("{gateway}/v1/status"))
+        .bearer_auth("qsgw_desktop_test_token_12345")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status.asr_ready);
+    assert!(!status.cleanup_configured);
+    assert!(!status.cleanup_ready);
+    assert_eq!(status.cleanup_model, "");
+
+    let response = request_cleanup(&client, &gateway, "测试文字").await;
+    assert!(!response.cleanup_applied);
+    assert_eq!(response.formatted_text, "测试文字");
+    assert_eq!(
+        response.fallback_reason.as_deref(),
+        Some("cleanup_not_configured")
+    );
+    assert!(log.lock().unwrap().cleanup_requests.is_empty());
+}
+
 #[tokio::test]
 async fn compatibility_with_gpt_4o_mini_transcribe_multipart_parameters() {
     let upstream_log = Arc::new(Mutex::new(MockUpstreamLog {
         openai_reply_text: "请打开 Claude Code 运行 cargo test".into(),
-        anthropic_reply_text: "请打开 Claude Code，运行 cargo test。".into(),
         ..Default::default()
     }));
     let upstream_url = spawn_mock_upstreams(upstream_log.clone()).await;
@@ -647,29 +946,30 @@ async fn compatibility_with_gpt_4o_mini_transcribe_multipart_parameters() {
         .await
         .unwrap();
 
-    assert!(res.cleanup_applied);
-    assert_eq!(res.formatted_text, "请打开 Claude Code，运行 cargo test。");
+    assert!(!res.cleanup_applied);
+    assert_eq!(res.formatted_text, "请打开 Claude Code 运行 cargo test");
     let log = upstream_log.lock().unwrap();
     assert_eq!(log.openai_models, vec!["gpt-4o-mini-transcribe"]);
     assert!(log.openai_keywords.is_empty());
     assert!(log.openai_languages.is_empty());
     assert_eq!(log.openai_singular_language, vec!["zh"]);
     assert_eq!(log.openai_prompts, vec!["Claude Code, rustls"]);
+    assert!(log.cleanup_requests.is_empty());
 }
 
 #[tokio::test]
 async fn guardrail_tampering_ogg_opus_oversize_and_tombstone_sync_coverage() {
     let upstream_log = Arc::new(Mutex::new(MockUpstreamLog {
-        // Upstream Anthropic tampers budget 3500 -> 4500 inside a spoken list!
+        // The upstream model changes the budget inside a spoken list.
         openai_reply_text: "第一预算 3500 元 第二周四上线".into(),
-        anthropic_reply_text: "1. 预算 4500 元\n2. 周四上线".into(),
+        cleanup_reply_text: "1. 预算 4500 元\n2. 周四上线".into(),
         ..Default::default()
     }));
     let upstream_url = spawn_mock_upstreams(upstream_log).await;
     let gw_url = spawn_gateway(&upstream_url, "gpt-transcribe", 3_000).await;
     let client = reqwest::Client::new();
 
-    // OGG/Opus magic header ("OggS...") accepted purely in memory; tampered digits caught by gateway guardrail!
+    // OGG/Opus is recognized in memory and the explicit cleanup retains the budget.
     let mut ogg_bytes = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00".to_vec();
     ogg_bytes.extend_from_slice(&[0u8; 64]);
     let ogg_form = reqwest::multipart::Form::new().part(
@@ -690,8 +990,11 @@ async fn guardrail_tampering_ogg_opus_oversize_and_tombstone_sync_coverage() {
         .await
         .unwrap();
     assert!(!res.cleanup_applied);
-    assert_eq!(res.fallback_reason.as_deref(), Some("digits_changed"));
     assert_eq!(res.formatted_text, "第一预算 3500 元 第二周四上线");
+    let cleaned = request_cleanup(&client, &gw_url, &res.raw_text).await;
+    assert!(!cleaned.cleanup_applied);
+    assert_eq!(cleaned.fallback_reason.as_deref(), Some("digits_changed"));
+    assert_eq!(cleaned.formatted_text, res.raw_text);
 
     // Unsupported random binary rejected with 400
     let bad_form = reqwest::multipart::Form::new().part(

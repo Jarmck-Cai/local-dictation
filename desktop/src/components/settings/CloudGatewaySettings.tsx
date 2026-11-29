@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, RefreshCw } from "lucide-react";
@@ -309,10 +309,7 @@ export const RecognitionModeSettings = ({ settings }: GatewaySettingsProps) => {
   );
 };
 
-export const CloudGatewaySettings = ({
-  settings,
-  children,
-}: GatewaySettingsProps & { children?: ReactNode }) => {
+export const CloudGatewaySettings = ({ settings }: GatewaySettingsProps) => {
   const { t } = useTranslation();
   const {
     view,
@@ -457,10 +454,10 @@ export const CloudGatewaySettings = ({
                   <p className="text-text/65">
                     {t("dictation.cloudGateway.testStatusUpstream", {
                       asr: testResult.asr_ready
-                        ? (testResult.asr_model ?? "OK")
+                        ? t("dictation.cloudGateway.available")
                         : t("dictation.cloudGateway.notReady"),
                       cleanup: testResult.cleanup_ready
-                        ? (testResult.cleanup_model ?? "OK")
+                        ? t("dictation.cloudGateway.available")
                         : t("dictation.cloudGateway.notReady"),
                       vocab: testResult.vocabulary_count,
                       rev: testResult.vocabulary_revision,
@@ -520,7 +517,6 @@ export const CloudGatewaySettings = ({
             </div>
           </>
         )}
-        {children}
       </div>
     </details>
   );

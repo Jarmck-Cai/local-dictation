@@ -26,6 +26,9 @@ const FALLBACK_REASONS = new Set([
   "claude_key_unavailable",
   "missing_claude_api_key",
   "cloud_state_unavailable",
+  "gateway_cleanup_unavailable",
+  "gateway_cleanup_rejected",
+  "cleanup_upstream_rate_limited",
 ]);
 const COMPLETED_OUTCOMES = new Set([
   "cleaned",
@@ -101,7 +104,9 @@ export function summarizeTimings(rows: DictationTiming[], now: number) {
       row.cleanup_reason?.trim() ||
       (FALLBACK_REASONS.has(row.outcome) ? row.outcome : null);
     if (
-      row.mode === "claude" &&
+      ["claude", "cloud", "cloud_gateway", "cloud_fallback_local"].includes(
+        row.mode,
+      ) &&
       reason &&
       !INCOMPLETE.has(reason) &&
       !["cleaned", "ready", "off"].includes(reason)

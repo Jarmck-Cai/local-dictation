@@ -108,76 +108,56 @@ fn numeric_fragments(text: &str) -> Vec<String> {
 }
 
 fn numbers_preserved_or_valid_spoken_list(raw: &str, candidate: &str) -> bool {
-    let raw_numbers = numeric_fragments(raw);
-    let candidate_numbers = numeric_fragments(candidate);
-    if raw_numbers == candidate_numbers {
-        return true;
+    let (candidate_body, candidate_labels) = split_numbered_list(candidate);
+    if candidate_labels.is_empty() {
+        return numeric_fragments(raw) == numeric_fragments(candidate);
     }
 
-    let Some((stripped_candidate, max_item)) = strip_sequential_list_markers(candidate) else {
+    let (raw_body, raw_labels) = split_numbered_list(raw);
+    let candidate_numbers = numeric_fragments(&candidate_body);
+    if raw_labels == candidate_labels {
+        return numeric_fragments(&raw_body) == candidate_numbers;
+    }
+    if !raw_labels.is_empty() || !is_sequential_list(&candidate_labels) {
         return false;
-    };
-    if !has_spoken_enumeration_cues(raw, max_item) {
-        return false;
     }
 
-    if raw_numbers == numeric_fragments(&stripped_candidate) {
-        return true;
-    }
-
-    // Support mixed ASR output where one ordinal was transcribed as `第 1 点`
-    // and the following item as `第二点`.
-    let stripped_raw = strip_arabic_spoken_ordinals(raw, max_item);
-    numeric_fragments(&stripped_raw) == numeric_fragments(&stripped_candidate)
+    // An unpunctuated “第2点…” may name a point in the body of an item.
+    // Prefer a complete sequence of explicit markers whenever it exists.
+    strip_spoken_list_markers(raw, &candidate_labels, false)
+        .or_else(|| strip_spoken_list_markers(raw, &candidate_labels, true))
+        .is_some_and(|raw_body| numeric_fragments(&raw_body) == candidate_numbers)
 }
 
-fn strip_sequential_list_markers(text: &str) -> Option<(String, usize)> {
-    let mut out = String::with_capacity(text.len());
-    let mut expected_next: usize = 1;
-    let mut current_run: usize = 0;
-    let mut max_completed_run: usize = 0;
-    let mut pending_single_item = false;
-
-    for (line_idx, line) in text.lines().enumerate() {
-        if line_idx > 0 {
-            out.push('\n');
+fn split_numbered_list(text: &str) -> (String, Vec<usize>) {
+    let mut body = String::with_capacity(text.len());
+    let mut labels = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            body.push('\n');
         }
-        if let Some((num, rest)) = parse_ordered_list_line(line) {
-            if num == expected_next && expected_next <= 20 {
-                if num == 1 {
-                    if current_run == 1 {
-                        return None;
-                    }
-                    pending_single_item = true;
-                    current_run = 1;
-                    expected_next = 2;
-                    out.push_str(rest);
-                    continue;
-                }
-                pending_single_item = false;
-                current_run = num;
-                max_completed_run = max_completed_run.max(current_run);
-                expected_next = num + 1;
-                out.push_str(rest);
-                continue;
-            } else if num == 1 && current_run >= 2 {
-                pending_single_item = true;
-                current_run = 1;
-                expected_next = 2;
-                out.push_str(rest);
-                continue;
-            } else {
-                return None;
-            }
+        if let Some((number, rest)) = parse_ordered_list_line(line) {
+            labels.push(number);
+            body.push_str(rest);
+        } else {
+            body.push_str(line);
         }
-        out.push_str(line);
     }
+    (body, labels)
+}
 
-    if current_run == 1 || pending_single_item || max_completed_run < 2 {
-        return None;
+fn is_sequential_list(labels: &[usize]) -> bool {
+    let mut expected = 1;
+    for &label in labels {
+        if label == 1 && expected >= 3 {
+            expected = 1;
+        }
+        if label != expected || label > 20 {
+            return false;
+        }
+        expected += 1;
     }
-
-    Some((out, max_completed_run))
+    expected >= 3
 }
 
 fn parse_ordered_list_line(line: &str) -> Option<(usize, &str)> {
@@ -191,53 +171,235 @@ fn parse_ordered_list_line(line: &str) -> Option<(usize, &str)> {
         return None;
     }
     let after_digits = &trimmed[digit_len..];
-    let rest = if let Some(r) = after_digits.strip_prefix('.') {
-        if !r.starts_with([' ', '\t']) {
+    let rest = if let Some(rest) = after_digits.strip_prefix(['.', ')']) {
+        if !rest.starts_with([' ', '\t']) {
             return None;
         }
-        r.trim_start_matches([' ', '\t'])
-    } else if let Some(r) = after_digits.strip_prefix('、') {
-        r.trim_start_matches([' ', '\t'])
-    } else if let Some(r) = after_digits.strip_prefix(')') {
-        if !r.starts_with([' ', '\t']) {
+        rest
+    } else {
+        after_digits.strip_prefix('、')?
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    (!rest.trim().is_empty()).then_some((number, rest))
+}
+
+const CHINESE_ORDINALS: [&str; 20] = [
+    "一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二", "十三", "十四",
+    "十五", "十六", "十七", "十八", "十九", "二十",
+];
+
+const ENGLISH_ORDINALS: [&str; 20] = [
+    "first",
+    "second",
+    "third",
+    "fourth",
+    "fifth",
+    "sixth",
+    "seventh",
+    "eighth",
+    "ninth",
+    "tenth",
+    "eleventh",
+    "twelfth",
+    "thirteenth",
+    "fourteenth",
+    "fifteenth",
+    "sixteenth",
+    "seventeenth",
+    "eighteenth",
+    "nineteenth",
+    "twentieth",
+];
+
+const CLAUSE_PUNCTUATION: [char; 15] = [
+    ',', '，', ';', '；', '、', ':', '：', '.', '。', '?', '？', '!', '！', '\r', '\n',
+];
+
+#[derive(Clone, Copy)]
+enum SpokenListMarker {
+    Ordinal(usize),
+    UnpunctuatedArabicPoint(usize),
+    First,
+    Next,
+    Last,
+}
+
+fn strip_spoken_list_markers(
+    raw: &str,
+    labels: &[usize],
+    allow_unpunctuated_points: bool,
+) -> Option<String> {
+    let mut body = String::with_capacity(raw.len());
+    let mut labels = labels.iter().copied().peekable();
+    let mut clause_start = true;
+    let mut word_start = true;
+    let mut previous_body_start = None;
+    let mut transitional_list = false;
+
+    for (index, ch) in raw.char_indices() {
+        let at_clause_start = clause_start;
+        let at_word_start = word_start;
+        word_start = ch.is_whitespace() || CLAUSE_PUNCTUATION.contains(&ch);
+        if !ch.is_whitespace() || CLAUSE_PUNCTUATION.contains(&ch) {
+            clause_start = CLAUSE_PUNCTUATION.contains(&ch);
+        }
+        if !at_word_start || previous_body_start.is_some_and(|end| index < end) {
+            continue;
+        }
+
+        let Some((marker, len)) = spoken_list_marker(&raw[index..], at_clause_start) else {
+            continue;
+        };
+        if !allow_unpunctuated_points
+            && matches!(marker, SpokenListMarker::UnpunctuatedArabicPoint(_))
+        {
+            continue;
+        }
+        if !transitional_list && matches!(marker, SpokenListMarker::Next | SpokenListMarker::Last) {
+            continue;
+        }
+
+        let expected = labels.next()?;
+        let matches = match marker {
+            SpokenListMarker::Ordinal(number)
+            | SpokenListMarker::UnpunctuatedArabicPoint(number) => number == expected,
+            SpokenListMarker::First => expected == 1,
+            SpokenListMarker::Next => expected > 1,
+            SpokenListMarker::Last => expected > 1 && matches!(labels.peek(), None | Some(1)),
+        };
+        if !matches {
             return None;
         }
-        r.trim_start_matches([' ', '\t'])
+        if expected == 1 {
+            transitional_list = matches!(marker, SpokenListMarker::First);
+        }
+
+        let previous_end = previous_body_start.unwrap_or(0);
+        let previous_body = &raw[previous_end..index];
+        if previous_body_start.is_some() && !previous_body.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        body.push_str(previous_body);
+        body.push(' ');
+        previous_body_start = Some(index + len);
+    }
+
+    let tail = &raw[previous_body_start?..];
+    if labels.next().is_some() || !tail.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    body.push_str(tail);
+    Some(body)
+}
+
+fn spoken_list_marker(text: &str, at_clause_start: bool) -> Option<(SpokenListMarker, usize)> {
+    use SpokenListMarker::{First, Last, Next, Ordinal};
+
+    if let Some(rest) = text.strip_prefix('第') {
+        return chinese_ordinal(rest, at_clause_start)
+            .map(|(marker, len)| (marker, '第'.len_utf8() + len));
+    }
+
+    for (cue, marker) in [
+        ("首先", First),
+        ("其次", Next),
+        ("再者", Next),
+        ("再次", Next),
+        ("另外", Next),
+        ("此外", Next),
+        ("然后", Next),
+        ("最后", Last),
+    ] {
+        if text.starts_with(cue) {
+            return Some((marker, cue.len()));
+        }
+    }
+
+    if let Some(rest) = text.strip_prefix('其') {
+        if let Some((number, cue)) = chinese_ordinal_word(rest) {
+            return Some((Ordinal(number), '其'.len_utf8() + cue.len()));
+        }
+    }
+    if let Some((number, cue)) = chinese_ordinal_word(text) {
+        if text[cue.len()..].starts_with(['是', '、', '，']) {
+            return Some((Ordinal(number), cue.len()));
+        }
+    }
+
+    if !at_clause_start {
+        return None;
+    }
+    let word_end = text.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if word_end == 0
+        || !text[word_end..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_whitespace() || CLAUSE_PUNCTUATION.contains(&ch))
+    {
+        return None;
+    }
+    let word = &text[..word_end];
+    ENGLISH_ORDINALS
+        .iter()
+        .position(|cue| {
+            word.eq_ignore_ascii_case(cue)
+                || (word.len() == cue.len() + 2
+                    && word[..cue.len()].eq_ignore_ascii_case(cue)
+                    && word[cue.len()..].eq_ignore_ascii_case("ly"))
+        })
+        .map(|index| (Ordinal(index + 1), word_end))
+}
+
+fn chinese_ordinal_word(text: &str) -> Option<(usize, &str)> {
+    CHINESE_ORDINALS
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, &word)| text.starts_with(word).then_some((index + 1, word)))
+}
+
+fn chinese_ordinal(text: &str, at_clause_start: bool) -> Option<(SpokenListMarker, usize)> {
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, word_len) = if digits == 0 {
+        let (number, word) = chinese_ordinal_word(trimmed)?;
+        (number, word.len())
+    } else if at_clause_start {
+        (trimmed[..digits].parse().ok()?, digits)
     } else {
         return None;
     };
-    if rest.trim().is_empty() {
-        return None;
+    let suffix = trimmed[word_len..].trim_start_matches([' ', '\t']);
+    let after_classifier = suffix
+        .strip_prefix(['点', '个', '项', '条', '步'])
+        .map(|rest| rest.trim_start_matches([' ', '\t']));
+    let has_separator = |text: &str| {
+        let mut chars = text.chars();
+        match chars.next() {
+            Some(',' | ':') => !chars.next().is_some_and(char::is_numeric),
+            Some('是' | '，' | '、' | '：') => true,
+            _ => false,
+        }
+    };
+    // Attached classifiers can describe a numbered entity within a list item.
+    // Accept an explicit separator, or the common unpunctuated prefix “第 1 点检查”.
+    let len = text.len() - trimmed.len() + word_len;
+    if has_separator(suffix) || after_classifier.is_some_and(has_separator) {
+        return Some((SpokenListMarker::Ordinal(number), len));
     }
-    Some((number, rest))
-}
-
-fn has_spoken_enumeration_cues(raw: &str, max_item: usize) -> bool {
-    if max_item < 2 {
-        return false;
+    if let Some(rest) = after_classifier {
+        if rest.starts_with(|ch: char| ch.is_numeric() || matches!(ch, '钟' | '的')) {
+            return None;
+        }
+        if digits > 0 {
+            return suffix
+                .starts_with('点')
+                .then_some((SpokenListMarker::UnpunctuatedArabicPoint(number), len));
+        }
+        return (!suffix.starts_with('个')).then_some((SpokenListMarker::Ordinal(number), len));
     }
-    let lower = raw.to_lowercase();
-    let has_chinese_pair = (contains_ordinal_one(raw) && contains_ordinal_two(raw))
-        || (raw.contains("首先")
-            && [
-                "其次", "再者", "再次", "另外", "此外", "然后", "最后", "第二",
-            ]
-            .iter()
-            .any(|cue| raw.contains(cue)))
-        || (raw.contains("一是") && raw.contains("二是"))
-        || (raw.contains("其一") && raw.contains("其二"))
-        || (raw.contains("一、") && raw.contains("二、"))
-        || (raw.contains("一，") && raw.contains("二，") && raw.contains("点"));
-
-    let has_english_pair = (has_english_word(&lower, "first")
-        && has_english_word(&lower, "second"))
-        || (has_english_word(&lower, "firstly") && has_english_word(&lower, "secondly"));
-
-    has_chinese_pair || has_english_pair
-}
-
-fn contains_ordinal_one(raw: &str) -> bool {
-    const NON_LIST_SUFFIXES: &[&str] = &[
+    // Remove only the number (and its “第” prefix) so nearby body digits remain intact.
+    let non_list_suffixes = [
         "时间",
         "名",
         "人称",
@@ -260,90 +422,15 @@ fn contains_ordinal_one(raw: &str) -> bool {
         "现场",
         "生产力",
         "要务",
+        "号",
+        "位",
+        "代",
     ];
-    for (idx, _) in raw.match_indices("第一") {
-        let after = &raw[idx + "第一".len()..];
-        if !NON_LIST_SUFFIXES.iter().any(|s| after.starts_with(s)) {
-            return true;
-        }
-    }
-    contains_arabic_ordinal(raw, 1)
-}
-
-fn contains_ordinal_two(raw: &str) -> bool {
-    const NON_LIST_SUFFIXES: &[&str] = &[
-        "名", "人称", "线", "季度", "届", "页", "版", "章", "节", "天", "周", "年", "个月", "阶段",
-        "梯队", "现场",
-    ];
-    for (idx, _) in raw.match_indices("第二") {
-        let after = &raw[idx + "第二".len()..];
-        if !NON_LIST_SUFFIXES.iter().any(|s| after.starts_with(s)) {
-            return true;
-        }
-    }
-    contains_arabic_ordinal(raw, 2)
-}
-
-fn contains_arabic_ordinal(raw: &str, target: usize) -> bool {
-    for (idx, _) in raw.match_indices('第') {
-        let after = raw[idx + '第'.len_utf8()..].trim_start_matches(' ');
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            continue;
-        }
-        if after[..digits].parse::<usize>().ok() == Some(target) {
-            let suffix = after[digits..].trim_start_matches(' ');
-            if suffix.is_empty()
-                || [
-                    "点", "个", "项", "条", "步", "是", "，", ",", "、", "：", ":",
-                ]
-                .iter()
-                .any(|s| suffix.starts_with(s))
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn strip_arabic_spoken_ordinals(raw: &str, max_item: usize) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(pos) = rest.find('第') {
-        out.push_str(&rest[..pos]);
-        let after_di = &rest[pos + '第'.len_utf8()..];
-        let trimmed = after_di.trim_start_matches(' ');
-        let space_len = after_di.len() - trimmed.len();
-        let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-        if digits > 0 {
-            if let Ok(num) = trimmed[..digits].parse::<usize>() {
-                let after_num = &trimmed[digits..];
-                let after_num_trimmed = after_num.trim_start_matches(' ');
-                if (1..=max_item).contains(&num)
-                    && [
-                        "点", "个", "项", "条", "步", "是", "，", ",", "、", "：", ":",
-                    ]
-                    .iter()
-                    .any(|s| after_num_trimmed.starts_with(s))
-                {
-                    out.push('第');
-                    rest = &after_di[space_len + digits..];
-                    continue;
-                }
-            }
-        }
-        out.push('第');
-        rest = after_di;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn has_english_word(lower: &str, target: &str) -> bool {
-    lower
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|w| w == target)
+    (digits == 0
+        && !non_list_suffixes
+            .iter()
+            .any(|word| suffix.starts_with(word)))
+    .then_some((SpokenListMarker::Ordinal(number), len))
 }
 
 fn comparison_text(text: &str) -> String {
@@ -616,29 +703,6 @@ pub(crate) fn local_endpoint(base: &str) -> Result<String, &'static str> {
     Ok(format!("{base}/chat/completions"))
 }
 
-pub(crate) fn validation_key_from_text(text: &str) -> Result<String, &'static str> {
-    for line in text.lines() {
-        let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
-        if let Some((name, value)) = line.split_once('=') {
-            if name.trim() == "ANTHROPIC_API_KEY" {
-                let value = value.trim();
-                let value = if value.len() >= 2
-                    && ((value.starts_with('"') && value.ends_with('"'))
-                        || (value.starts_with('\'') && value.ends_with('\'')))
-                {
-                    &value[1..value.len() - 1]
-                } else {
-                    value
-                };
-                if !value.is_empty() && !value.chars().any(char::is_control) {
-                    return Ok(value.to_string());
-                }
-            }
-        }
-    }
-    Err("validation_key_not_found")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,22 +936,6 @@ mod tests {
     }
 
     #[test]
-    fn imports_only_explicit_anthropic_key_without_echoing_other_lines() {
-        assert_eq!(
-            validation_key_from_text("OTHER=fake\nANTHROPIC_API_KEY='fake-test-key'\n"),
-            Ok("fake-test-key".into())
-        );
-        assert_eq!(
-            validation_key_from_text("ANTHROPIC_API_KEY=\n"),
-            Err("validation_key_not_found")
-        );
-        assert_eq!(
-            validation_key_from_text("# ANTHROPIC_API_KEY=fake\nOTHER=value"),
-            Err("validation_key_not_found")
-        );
-    }
-
-    #[test]
     fn allows_spoken_ordinals_rewritten_to_multiline_ordered_lists() {
         // Positive 1: Spoken 第一/第二/第三 -> 1. / 2. / 3.
         assert_eq!(
@@ -931,6 +979,96 @@ mod tests {
             "Please do two things:\n1. Run cargo test\n2. Push the branch"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn keeps_factual_ordinals_inside_spoken_list_items() {
+        for (raw, preserved, altered) in [
+            (
+                "第一，桌面采用第2个方案，第二，运行测试",
+                "1. 桌面采用第2个方案\n2. 运行测试",
+                "1. 桌面采用该方案\n2. 运行测试",
+            ),
+            (
+                "第1点，读取配置，第2项保留原值，第二点，运行测试",
+                "1. 读取配置，第2项保留原值\n2. 运行测试",
+                "1. 读取配置，保留原值\n2. 运行测试",
+            ),
+            (
+                "第1点，读取配置，第2点配置保留原值，第二点，运行测试",
+                "1. 读取配置，第2点配置保留原值\n2. 运行测试",
+                "1. 读取配置，配置保留原值\n2. 运行测试",
+            ),
+            (
+                "首先准备日志，第2点钟检查运行情况，其次检查缓存",
+                "1. 准备日志，第2点钟检查运行情况\n2. 检查缓存",
+                "1. 准备日志，检查运行情况\n2. 检查缓存",
+            ),
+        ] {
+            assert_eq!(
+                validate_cleanup_text(raw, preserved).as_deref(),
+                Ok(preserved)
+            );
+            assert_eq!(
+                validate_cleanup_text(raw, altered),
+                Err("digits_changed"),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn requires_source_markers_to_support_new_list_labels() {
+        for (raw, candidate) in [
+            (
+                "采用第1个方案，再采用第2个方案",
+                "1. 采用方案\n2. 再采用方案",
+            ),
+            ("第二，运行测试，第一，打开日志", "1. 运行测试\n2. 打开日志"),
+            (
+                "第一，打开日志，第二，运行测试并打印结果",
+                "1. 打开日志\n2. 运行测试\n3. 打印结果",
+            ),
+            (
+                "Use the first option and fall back to the second option",
+                "1. Use the option\n2. Fall back to the option",
+            ),
+            ("第一，打开日志，第三，运行测试", "1. 打开日志\n2. 运行测试"),
+        ] {
+            assert_eq!(
+                validate_cleanup_text(raw, candidate),
+                Err("digits_changed"),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_consecutive_markers_without_consuming_item_numbers() {
+        for (raw, candidate) in [
+            (
+                "第 1 项是核对第2项配置，第二点检查端口，第三步：读取第3条记录",
+                "1. 核对第2项配置\n2. 检查端口\n3. 读取第3条记录",
+            ),
+            (
+                "第一，打开日志，第2点检查端口 8787，第3，核对超时 8000 毫秒",
+                "1. 打开日志\n2. 检查端口 8787\n3. 核对超时 8000 毫秒",
+            ),
+            (
+                "First, verify port 8787; second, run the tests; third, check exit code 0",
+                "1. Verify port 8787\n2. Run the tests\n3. Check exit code 0",
+            ),
+            (
+                "1. 读取第2项配置\n2. 核对端口 8787",
+                "1. 读取第2项配置。\n2. 核对端口 8787。",
+            ),
+        ] {
+            assert_eq!(
+                validate_cleanup_text(raw, candidate).as_deref(),
+                Ok(candidate),
+                "{raw}"
+            );
+        }
     }
 
     #[test]

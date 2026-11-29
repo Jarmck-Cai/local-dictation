@@ -25,8 +25,6 @@ export interface GatewayConnectionTestResult {
   device_id: string | null;
   asr_ready: boolean;
   cleanup_ready: boolean;
-  asr_model: string | null;
-  cleanup_model: string | null;
   vocabulary_revision: number;
   vocabulary_count: number;
   latency_ms: number;

@@ -1,4 +1,4 @@
-//! Pure in-memory upstream clients for OpenAI ASR and Anthropic text cleanup.
+//! Pure in-memory upstream clients for OpenAI ASR and text cleanup.
 //!
 //! Audio buffers are moved directly into the outbound multipart request and
 //! freed immediately upon ASR completion — zero bytes ever touch the filesystem.
@@ -198,18 +198,13 @@ pub async fn transcribe_openai(
         }
     }
 
-    let mut auth_val = HeaderValue::from_bytes(
-        [b"Bearer ".as_slice(), api_key.as_bytes()]
-            .concat()
-            .as_slice(),
-    )
-    .map_err(|_| "invalid_openai_api_key")?;
-    auth_val.set_sensitive(true);
-
     let endpoint = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
     let mut response = client
         .post(endpoint)
-        .header(reqwest::header::AUTHORIZATION, auth_val)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            openai_authorization(api_key)?,
+        )
         .multipart(form)
         .timeout(Duration::from_millis(timeout_ms))
         .send()
@@ -280,7 +275,7 @@ fn token_limit(raw: &str) -> usize {
         .clamp(512, 8192)
 }
 
-pub struct AnthropicCleanupRequest<'a> {
+pub struct OpenAiCleanupRequest<'a> {
     pub base_url: &'a str,
     pub api_key: &'a SecretString,
     pub model: &'a str,
@@ -291,11 +286,11 @@ pub struct AnthropicCleanupRequest<'a> {
     pub max_budget_ms: u64,
 }
 
-pub async fn cleanup_anthropic(
+pub async fn cleanup_openai(
     client: &reqwest::Client,
-    req: AnthropicCleanupRequest<'_>,
+    req: OpenAiCleanupRequest<'_>,
 ) -> Result<String, &'static str> {
-    let AnthropicCleanupRequest {
+    let OpenAiCleanupRequest {
         base_url,
         api_key,
         model,
@@ -306,26 +301,22 @@ pub async fn cleanup_anthropic(
         max_budget_ms,
     } = req;
     let budget_ms = policy::cleanup_budget_ms(raw, max_budget_ms);
-    let mut header =
-        HeaderValue::from_bytes(api_key.as_bytes()).map_err(|_| "invalid_anthropic_api_key")?;
-    header.set_sensitive(true);
-
-    let mut payload = json!({
+    let payload = json!({
         "model": model,
-        "max_tokens": token_limit(raw),
-        "system": build_cleanup_system_prompt(strength, natural_paragraphs, terms),
-        "messages": [{"role": "user", "content": raw}],
+        "store": false,
+        "reasoning": {"effort": "none"},
+        "max_output_tokens": token_limit(raw),
+        "instructions": build_cleanup_system_prompt(strength, natural_paragraphs, terms),
+        "input": [{"role": "user", "content": raw}],
     });
-    if model.contains("haiku-5") {
-        payload["thinking"] = json!({"type": "disabled"});
-        payload["output_config"] = json!({"effort": "low"});
-    }
 
-    let endpoint = format!("{}/v1/messages", base_url.trim_end_matches('/'));
+    let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
     let mut response = client
         .post(endpoint)
-        .header("x-api-key", header)
-        .header("anthropic-version", "2023-06-01")
+        .header(
+            reqwest::header::AUTHORIZATION,
+            openai_authorization(api_key)?,
+        )
         .json(&payload)
         .timeout(Duration::from_millis(budget_ms))
         .send()
@@ -349,25 +340,43 @@ pub async fn cleanup_anthropic(
     let bytes =
         read_bounded_body(&mut response, "cleanup_timeout", "cleanup_request_failed").await?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_response")?;
-    if body.get("stop_reason").and_then(Value::as_str) != Some("end_turn") {
+    let candidate = completed_output_text(&body)?;
+    policy::validate_cleanup_text(raw, &candidate)
+}
+
+fn openai_authorization(api_key: &SecretString) -> Result<HeaderValue, &'static str> {
+    let mut value = HeaderValue::from_bytes(&[b"Bearer ".as_slice(), api_key.as_bytes()].concat())
+        .map_err(|_| "invalid_openai_api_key")?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn completed_output_text(body: &Value) -> Result<String, &'static str> {
+    if body["status"] != "completed"
+        || !body["error"].is_null()
+        || !body["incomplete_details"].is_null()
+    {
         return Err("incomplete_or_refused_response");
     }
-    let candidate = body
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or("invalid_response")?
-        .iter()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-        .map(|block| {
-            block
-                .get("text")
-                .and_then(Value::as_str)
-                .ok_or("invalid_response")
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .join("");
-
-    policy::validate_cleanup_text(raw, &candidate)
+    let mut candidate = String::new();
+    for message in body["output"].as_array().ok_or("invalid_response")? {
+        if message["type"] != "message" || message["role"] != "assistant" {
+            return Err("invalid_response");
+        }
+        if message["status"] != "completed" {
+            return Err("incomplete_or_refused_response");
+        }
+        for part in message["content"].as_array().ok_or("invalid_response")? {
+            match part["type"].as_str() {
+                Some("output_text") => {
+                    candidate.push_str(part["text"].as_str().ok_or("invalid_response")?);
+                }
+                Some("refusal") => return Err("incomplete_or_refused_response"),
+                _ => return Err("invalid_response"),
+            }
+        }
+    }
+    Ok(candidate)
 }
 
 async fn read_bounded_body(

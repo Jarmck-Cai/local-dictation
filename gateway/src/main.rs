@@ -24,9 +24,9 @@ async fn main() {
     let bind_addr = config.bind_addr.clone();
     let device_count = config.tokens.device_count();
     let asr_ready = config.openai_api_key.is_some();
-    let cleanup_ready = config.anthropic_api_key.is_some();
+    let cleanup_configured = config.cleanup_configured();
     let asr_model = config.openai_asr_model.clone();
-    let cleanup_model = config.anthropic_cleanup_model.clone();
+    let cleanup_model = config.openai_cleanup_model.clone().unwrap_or_default();
 
     let vocab = match VocabularyStore::open(&config.db_path) {
         Ok(store) => store,
@@ -54,13 +54,13 @@ async fn main() {
     };
 
     log::info!(
-        "local-dictation-gateway v{} listening on {} (devices={}, asr_ready={}, asr_model={}, cleanup_ready={}, cleanup_model={})",
+        "local-dictation-gateway v{} listening on {} (devices={}, asr_ready={}, asr_model={}, cleanup_configured={}, cleanup_model={})",
         env!("CARGO_PKG_VERSION"),
         bind_addr,
         device_count,
         asr_ready,
         asr_model,
-        cleanup_ready,
+        cleanup_configured,
         cleanup_model
     );
 

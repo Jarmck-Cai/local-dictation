@@ -157,14 +157,16 @@ pub(crate) async fn process_transcription_output(
     processed
 }
 
-async fn process_with_session(
+pub(crate) async fn process_with_session(
     app: &AppHandle,
     transcription: &str,
     session: &CleanupSession,
+    allow_gateway: bool,
 ) -> ProcessedTranscription {
     let prepared = crate::vocabulary::apply_confirmed(app, transcription);
-    let mut processed =
-        processed_outcome(dictation_cleanup::cleanup_with_session(app, session, &prepared).await);
+    let mut processed = processed_outcome(
+        dictation_cleanup::cleanup_with_session(app, session, &prepared, allow_gateway).await,
+    );
     processed.raw_text = transcription.into();
     processed
 }
@@ -509,6 +511,7 @@ impl ShortcutAction for TranscribeAction {
                                 &ah,
                                 &mut gateway_session,
                                 &samples,
+                                &cleanup_session,
                             ),
                             || rm.was_cancelled_since(cancel_generation),
                         )
@@ -619,7 +622,12 @@ impl ShortcutAction for TranscribeAction {
                                 }
                                 let cleanup_time = Instant::now();
                                 let Some(local_processed) = complete_unless_cancelled(
-                                    process_with_session(&ah, &transcription, &cleanup_session),
+                                    process_with_session(
+                                        &ah,
+                                        &transcription,
+                                        &cleanup_session,
+                                        gateway_fallback_reason.is_none(),
+                                    ),
                                     || rm.was_cancelled_since(cancel_generation),
                                 )
                                 .await

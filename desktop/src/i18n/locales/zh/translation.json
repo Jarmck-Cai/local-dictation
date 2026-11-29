@@ -799,29 +799,20 @@
       "mode": "文字整理方式",
       "options": "整理选项",
       "modes": {
-        "claude": "Claude",
-        "local": "本机模型",
-        "off": "关闭整理"
+        "local": "本机整理",
+        "off": "关闭整理",
+        "cloud": "云端整理"
       },
       "hints": {
-        "claude": "Claude 整理转写文字，并使用相关词库提示。",
         "local": "连接本机兼容服务，失败时保留原文，不转用云端。",
-        "off": "直接使用语音识别结果。"
+        "off": "直接使用语音识别结果。",
+        "cloud": "通过已配置的网关整理最终转录。网关不可用时保留识别结果。"
       },
       "fallback": "整理超时或失败时，使用应用了已确认词库的转录结果。",
       "saved": "整理设置已保存",
       "saveFailed": "设置未保存，请检查本机地址与模型名称后重试。",
       "loadFailed": "无法读取整理设置。",
       "save": "保存设置",
-      "keyLabel": "Claude API 密钥",
-      "keyPlaceholder": "输入新密钥（保存后不回显）",
-      "keyConfigured": "Claude 密钥已配置（不回显）",
-      "keyMissing": "尚未配置 Claude 密钥；未配置时使用原始转写。",
-      "saveKey": "保存密钥",
-      "removeKey": "移除密钥",
-      "keySaved": "密钥已保存至 Windows 本机安全存储",
-      "keyRemoved": "Claude 密钥已移除",
-      "keyFailed": "密钥操作未完成，请重试。",
       "localAddress": "本机整理地址",
       "localAddressPlaceholder": "http://127.0.0.1:11434/v1",
       "localModel": "模型名称",
@@ -978,7 +969,9 @@
         "gateway_unauthorized": "网关设备令牌未通过校验，已回退本地识别",
         "gateway_upstream_error": "网关上游暂不可用，已回退本地模型完成兜底",
         "gateway_http_error": "云端网关返回异常，已回退本地识别",
-        "cleanup_not_configured": "网关未配置整理密钥，保留一级识别原文"
+        "cleanup_not_configured": "网关未配置整理密钥，保留一级识别原文",
+        "gateway_cleanup_unavailable": "云端整理未就绪，使用识别结果",
+        "gateway_cleanup_rejected": "云端整理未通过检查，使用识别结果"
       },
       "cleanupFallback": "整理回退：{{reason}}",
       "cleanupFallbackUnknown": "整理未完成，保留本地转录",
@@ -1086,28 +1079,27 @@
       "cloudRecognition": "云端识别",
       "localRecognition": "本机识别",
       "modeUnavailable": "整理状态暂不可用",
-      "cloudPaused": "Claude 整理已暂停",
+      "cloudPaused": "云端整理已暂停",
       "shortcut": "按住 {{shortcut}} 说话",
       "shortcutWithKey": "按住 <keycap>{{shortcut}}</keycap> 说话",
       "dataHelp": "查看当前模式的数据处理说明",
       "dataTitle": "当前模式如何处理数据",
       "audioLocal": "音频在本机识别，不上传。",
-      "audioCloudGateway": "音频经加密通道在自建网关内存中转发识别（网关零音频落盘）；断网或超时自动按需加载本机 SenseVoiceSmall 离线兜底。",
+      "audioCloudGateway": "云端识别时，网关通过加密连接转发录音，不在网关保存音频。识别失败时可回退本机。",
       "dataModes": {
-        "claude": "启用 Claude 整理时，会发送转写文字和相关词库提示。",
         "local": "转写文字交给设置中的本机兼容服务整理，失败时不转用云端。",
-        "off": "关闭整理，直接使用本地识别结果和已确认词库。",
-        "cloudGateway": "上游 OpenAI 与 Claude 密钥由自建网关集中托管，本机零上游密钥；高频技术词与确认词条跨设备同步。"
+        "off": "关闭整理，直接使用识别结果和已确认词库。",
+        "cloud": "开启云端整理时，最终转录和必要词库提示会交给网关。"
       }
     },
     "cloudGateway": {
       "title": "云端连接",
-      "description": "云端听写会把音频发给自建网关和语音识别服务。支持实时转录的新版网关会在说话时开始识别。识别失败时可使用本机 SenseVoiceSmall。",
+      "description": "选择云端识别时，听写音频会发送到网关和识别服务。连接支持实时识别的网关时，可以边说边转录。",
       "loadFailed": "无法读取云端网关设置。",
       "modeLabel": "识别模式",
       "modes": {
         "cloud_first": "云端优先",
-        "local_only": "仅本地"
+        "local_only": "本机识别"
       },
       "banners": {
         "cloudActive": "当前使用云端识别，失败时切换到本机。",
@@ -1150,7 +1142,8 @@
         "gateway_timeout": "连接云端网关超时。",
         "gateway_unreachable": "无法连接到该网关地址。",
         "generic": "网关操作未完成，请检查地址与网络后重试。"
-      }
+      },
+      "available": "就绪"
     },
     "autoPaste": {
       "blockedAndCopied": {

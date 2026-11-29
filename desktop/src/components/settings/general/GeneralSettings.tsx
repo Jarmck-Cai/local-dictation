@@ -4,7 +4,6 @@ import { ShortcutInput } from "../ShortcutInput";
 import { SettingsGroup } from "../../ui/SettingsGroup";
 import { MuteWhileRecording } from "../MuteWhileRecording";
 import {
-  ClaudeKeySettings,
   DictationCleanup,
   useDictationCleanupSettings,
 } from "../DictationCleanup";
@@ -37,9 +36,7 @@ export const GeneralSettings = () => {
       </SettingsGroup>
       <RecognitionModeSettings settings={gateway} />
       <DictationCleanup settings={cleanup} />
-      <CloudGatewaySettings settings={gateway}>
-        <ClaudeKeySettings settings={cleanup} />
-      </CloudGatewaySettings>
+      <CloudGatewaySettings settings={gateway} />
       <SenseVoiceModel />
       <SettingsGroup title={t("settings.general.shortcut.title")}>
         <ShortcutInput shortcutId="cancel" grouped />

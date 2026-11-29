@@ -9,7 +9,7 @@ pub mod vocab;
 use crate::auth::{SecretString, TokenRegistry};
 use crate::upstream::{AudioPayload, CleanupStrength};
 use crate::vocab::{VocabularyStore, VocabularySyncRequest, VocabularySyncResponse};
-use axum::extract::{DefaultBodyLimit, Multipart, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -20,13 +20,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
-pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_OPENAI_ASR_MODEL: &str = "gpt-transcribe";
 pub const DEFAULT_OPENAI_REALTIME_ASR_MODEL: &str = "gpt-live-transcribe";
-pub const DEFAULT_ANTHROPIC_CLEANUP_MODEL: &str = "claude-haiku-5-5";
+pub const DEFAULT_OPENAI_CLEANUP_MODEL: &str = "gpt-6-luna";
 pub const DEFAULT_MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_ASR_TIMEOUT_MS: u64 = 20_000;
 pub const DEFAULT_CLEANUP_TIMEOUT_MS: u64 = 8_000;
+const MAX_CLEANUP_BODY_BYTES: usize = 256 * 1024;
+const MAX_CLEANUP_RAW_BYTES: usize = 64 * 1024;
 
 pub struct GatewayConfig {
     pub bind_addr: String,
@@ -36,9 +37,7 @@ pub struct GatewayConfig {
     pub openai_base_url: String,
     pub openai_asr_model: String,
     pub openai_realtime_asr_model: Option<String>,
-    pub anthropic_api_key: Option<SecretString>,
-    pub anthropic_base_url: String,
-    pub anthropic_cleanup_model: String,
+    pub openai_cleanup_model: Option<String>,
     pub max_audio_bytes: usize,
     pub asr_timeout_ms: u64,
     pub cleanup_timeout_ms: u64,
@@ -72,17 +71,10 @@ impl GatewayConfig {
         let openai_realtime_asr_model = (!openai_realtime_asr_model.trim().is_empty())
             .then(|| openai_realtime_asr_model.trim().to_owned());
 
-        let anthropic_api_key = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .and_then(SecretString::new);
-        let anthropic_base_url = std::env::var("ANTHROPIC_BASE_URL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_string());
-        let anthropic_cleanup_model = std::env::var("ANTHROPIC_CLEANUP_MODEL")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_ANTHROPIC_CLEANUP_MODEL.to_string());
+        let openai_cleanup_model = std::env::var("OPENAI_CLEANUP_MODEL")
+            .unwrap_or_else(|_| DEFAULT_OPENAI_CLEANUP_MODEL.to_string());
+        let openai_cleanup_model = (!openai_cleanup_model.trim().is_empty())
+            .then(|| openai_cleanup_model.trim().to_owned());
 
         let max_audio_bytes = std::env::var("GATEWAY_MAX_AUDIO_BYTES")
             .ok()
@@ -108,13 +100,15 @@ impl GatewayConfig {
             openai_base_url,
             openai_asr_model,
             openai_realtime_asr_model,
-            anthropic_api_key,
-            anthropic_base_url,
-            anthropic_cleanup_model,
+            openai_cleanup_model,
             max_audio_bytes,
             asr_timeout_ms,
             cleanup_timeout_ms,
         })
+    }
+
+    pub fn cleanup_configured(&self) -> bool {
+        self.openai_api_key.is_some() && self.openai_cleanup_model.is_some()
     }
 }
 
@@ -128,6 +122,7 @@ impl AppState {
     pub fn new(config: GatewayConfig, vocab: VocabularyStore) -> Result<Arc<Self>, String> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(4))
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
@@ -150,6 +145,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/vocabulary/sync", post(handle_sync_vocabulary))
         .route("/v1/dictate", post(handle_dictate))
         .route("/v1/dictate/stream", get(realtime::handle_stream))
+        .route(
+            "/v1/cleanup",
+            post(handle_cleanup).layer(DefaultBodyLimit::max(MAX_CLEANUP_BODY_BYTES)),
+        )
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
 }
@@ -168,6 +167,8 @@ pub struct StatusResponse {
     pub device_id: String,
     pub asr_ready: bool,
     pub cleanup_ready: bool,
+    #[serde(default)]
+    pub cleanup_configured: bool,
     pub asr_model: String,
     pub realtime_asr_model: Option<String>,
     pub cleanup_model: String,
@@ -238,10 +239,11 @@ async fn handle_status(
         version: env!("CARGO_PKG_VERSION").into(),
         device_id: device_id.to_string(),
         asr_ready: state.config.openai_api_key.is_some(),
-        cleanup_ready: state.config.anthropic_api_key.is_some(),
+        cleanup_ready: false,
+        cleanup_configured: state.config.cleanup_configured(),
         asr_model: state.config.openai_asr_model.clone(),
         realtime_asr_model: state.config.openai_realtime_asr_model.clone(),
-        cleanup_model: state.config.anthropic_cleanup_model.clone(),
+        cleanup_model: String::new(),
         vocabulary_revision,
         vocabulary_count,
     }))
@@ -487,9 +489,68 @@ async fn handle_dictate(
     })?;
     let asr_ms = asr_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
-    Ok(Json(
-        context.complete(&state, raw_text, audio_len, asr_ms).await,
-    ))
+    log::info!(
+        "dictate_ok device={} audio_bytes={} asr_ms={}",
+        context.device_id,
+        audio_len,
+        asr_ms
+    );
+    let mut response = DictateResponse::recognition(raw_text, asr_ms, context.vocabulary_revision);
+    response.report_legacy_cleanup(context.meta.cleanup_enabled);
+    Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CleanupRequest {
+    raw_text: String,
+    #[serde(default)]
+    strength: CleanupStrength,
+    #[serde(default = "default_true")]
+    natural_paragraphs: bool,
+    #[serde(default)]
+    hint_terms: Vec<String>,
+}
+
+async fn handle_cleanup(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Json<DictateResponse>, ApiError> {
+    let device_id = authenticate(&state, request.headers())?;
+    let Json(payload) = Json::<CleanupRequest>::from_request(request, &state)
+        .await
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                cleanup_payload_too_large()
+            } else {
+                ApiError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_cleanup_payload",
+                }
+            }
+        })?;
+    if payload.raw_text.len() > MAX_CLEANUP_RAW_BYTES {
+        return Err(cleanup_payload_too_large());
+    }
+    let revision = state.vocab.summary().map(|(rev, _)| rev).unwrap_or(0);
+    let mut response = DictateResponse::recognition(payload.raw_text, 0, revision);
+    response
+        .apply_cleanup(
+            &state,
+            device_id,
+            payload.strength,
+            payload.natural_paragraphs,
+            &payload.hint_terms,
+        )
+        .await;
+    Ok(Json(response))
+}
+
+fn cleanup_payload_too_large() -> ApiError {
+    ApiError {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        code: "cleanup_payload_too_large",
+    }
 }
 
 struct DictateContext {
@@ -508,98 +569,87 @@ impl DictateContext {
             meta,
         }
     }
+}
 
-    async fn complete(
-        &self,
-        state: &AppState,
-        raw_text: String,
-        audio_len: usize,
-        asr_ms: u64,
-    ) -> DictateResponse {
-        let Self {
-            device_id,
-            meta,
-            prompt_terms,
-            vocabulary_revision,
-        } = self;
-        let mut response = DictateResponse {
-            formatted_text: policy::normalize_output(&raw_text),
+impl DictateResponse {
+    fn recognition(raw_text: String, asr_ms: u64, vocabulary_revision: i64) -> Self {
+        Self {
+            formatted_text: raw_text.clone(),
             raw_text,
             cleanup_applied: false,
             fallback_reason: None,
             asr_ms,
             cleanup_ms: 0,
-            vocabulary_revision: *vocabulary_revision,
-        };
-        if response.raw_text.trim().is_empty() {
-            log::info!(
-                "dictate_empty device={} audio_bytes={} asr_ms={}",
-                device_id,
-                audio_len,
-                asr_ms
-            );
-            response.raw_text.clear();
-            response.formatted_text.clear();
-            return response;
+            vocabulary_revision,
+        }
+    }
+
+    fn report_legacy_cleanup(&mut self, requested: bool) {
+        if requested && !self.raw_text.trim().is_empty() {
+            self.fallback_reason = Some("cleanup_not_configured".into());
+        }
+    }
+
+    async fn apply_cleanup(
+        &mut self,
+        state: &AppState,
+        device_id: &str,
+        strength: CleanupStrength,
+        natural_paragraphs: bool,
+        hint_terms: &[String],
+    ) {
+        if self.raw_text.trim().is_empty() {
+            return;
+        }
+        if self.raw_text.len() > MAX_CLEANUP_RAW_BYTES {
+            self.fallback_reason = Some("cleanup_payload_too_large".into());
+            return;
         }
 
-        if !meta.cleanup_enabled {
-            log::info!(
-                "dictate_ok device={} audio_bytes={} asr_ms={} cleanup_ms=0 cleanup=off",
-                device_id,
-                audio_len,
-                asr_ms
-            );
-            return response;
-        }
-
-        let Some(anthropic_key) = state.config.anthropic_api_key.as_ref() else {
-            response.fallback_reason = Some("cleanup_not_configured".into());
-            return response;
+        let (Some(api_key), Some(model)) = (
+            state.config.openai_api_key.as_ref(),
+            state.config.openai_cleanup_model.as_deref(),
+        ) else {
+            self.fallback_reason = Some("cleanup_not_configured".into());
+            return;
         };
 
-        // Step 2: Anthropic Claude formatting & spoken list structuring (graceful fallback on failure).
         let cleanup_started = Instant::now();
-        let cleanup_result = upstream::cleanup_anthropic(
+        let terms = state
+            .vocab
+            .select_cleanup_terms(&self.raw_text, hint_terms, 48);
+        let cleanup_result = upstream::cleanup_openai(
             &state.http,
-            upstream::AnthropicCleanupRequest {
-                base_url: &state.config.anthropic_base_url,
-                api_key: anthropic_key,
-                model: &state.config.anthropic_cleanup_model,
-                raw: &response.raw_text,
-                strength: meta.strength,
-                natural_paragraphs: meta.natural_paragraphs,
-                terms: prompt_terms,
+            upstream::OpenAiCleanupRequest {
+                base_url: &state.config.openai_base_url,
+                api_key,
+                model,
+                raw: &self.raw_text,
+                strength,
+                natural_paragraphs,
+                terms: &terms,
                 max_budget_ms: state.config.cleanup_timeout_ms,
             },
         )
         .await;
-        response.cleanup_ms = cleanup_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.cleanup_ms = cleanup_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
         match cleanup_result {
             Ok(formatted_text) => {
                 log::info!(
-                    "dictate_ok device={} audio_bytes={} asr_ms={} cleanup_ms={} cleanup=applied",
-                    device_id,
-                    audio_len,
-                    asr_ms,
-                    response.cleanup_ms
+                    "dictate_cleanup_ok device={device_id} cleanup_ms={}",
+                    self.cleanup_ms
                 );
-                response.formatted_text = formatted_text;
-                response.cleanup_applied = true;
+                self.formatted_text = formatted_text;
+                self.cleanup_applied = true;
             }
             Err(reason) => {
                 log::warn!(
-                "dictate_cleanup_fallback device={} audio_bytes={} asr_ms={} cleanup_ms={} reason={}",
-                device_id,
-                audio_len,
-                asr_ms,
-                response.cleanup_ms,
-                reason
-            );
-                response.fallback_reason = Some(reason.into());
+                    "dictate_cleanup_fallback device={device_id} cleanup_ms={} reason={reason}",
+                    self.cleanup_ms
+                );
+                self.fallback_reason = Some(reason.into());
             }
         }
-        response
     }
 }

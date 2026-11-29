@@ -89,6 +89,8 @@ pub struct VocabularySyncEntry {
     pub enabled: bool,
     #[serde(default)]
     pub updated_at_ms: i64,
+    /// Outgoing writes carry zero for an ordinary observation, or the observed
+    /// tombstone revision for an explicit re-enable. Responses carry the row revision.
     #[serde(default)]
     pub revision: i64,
 }
@@ -215,11 +217,12 @@ impl VocabularyStore {
                 count: u32,
                 enabled: bool,
                 updated_at_ms: i64,
+                revision: i64,
             }
 
             let existing: Option<ExistingRow> = tx
                 .query_row(
-                    "SELECT term, kind, aliases_json, context, count, enabled, updated_at_ms
+                    "SELECT term, kind, aliases_json, context, count, enabled, updated_at_ms, revision
                      FROM gateway_vocabulary WHERE normalized = ?1",
                     [&normalized],
                     |r| {
@@ -231,6 +234,7 @@ impl VocabularyStore {
                             count: r.get::<_, i64>(4)?.clamp(1, i64::from(u32::MAX)) as u32,
                             enabled: r.get::<_, i64>(5)? != 0,
                             updated_at_ms: r.get(6)?,
+                            revision: r.get(7)?,
                         })
                     },
                 )
@@ -239,6 +243,9 @@ impl VocabularyStore {
 
             match existing {
                 None => {
+                    if cleaned.revision > 0 {
+                        continue;
+                    }
                     if total_rows >= MAX_TOTAL_ROWS {
                         return Err("vocabulary_capacity_exceeded");
                     }
@@ -267,6 +274,16 @@ impl VocabularyStore {
                     upserted += 1;
                 }
                 Some(ex) => {
+                    // A refresh from an older client can contain an enabled copy
+                    // of a downloaded term with an arbitrarily fresh timestamp.
+                    let explicit_enable = cleaned.enabled && cleaned.revision > 0;
+                    if explicit_enable && (ex.enabled || cleaned.revision != ex.revision) {
+                        continue;
+                    }
+                    if !ex.enabled && !explicit_enable {
+                        continue;
+                    }
+
                     let ex_kind = VocabularyKind::parse_kind(&ex.kind_str);
                     let ex_aliases: Vec<String> =
                         serde_json::from_str(&ex.aliases_json).unwrap_or_default();
@@ -292,10 +309,8 @@ impl VocabularyStore {
                         ex.term.clone()
                     };
 
-                    let merged_enabled = if incoming_newer {
+                    let merged_enabled = if explicit_enable || incoming_newer {
                         cleaned.enabled
-                    } else if incoming_higher_kind {
-                        true
                     } else {
                         ex.enabled
                     };
@@ -381,13 +396,14 @@ impl VocabularyStore {
             result.len() >= max_terms
         };
 
-        for hint in hint_terms {
-            if push_term(hint) {
-                return result;
-            }
-        }
-
         if let Ok(conn) = self.conn.lock() {
+            for hint in hint_terms {
+                if let Some(hint) = allowed_hint(&conn, hint) {
+                    if push_term(&hint) {
+                        return result;
+                    }
+                }
+            }
             if let Ok(mut stmt) = conn.prepare(
                 "SELECT term FROM gateway_vocabulary
                  WHERE enabled = 1
@@ -411,6 +427,64 @@ impl VocabularyStore {
         }
 
         result
+    }
+
+    /// Limit cleanup vocabulary to terms supported by the recognized text.
+    pub fn select_cleanup_terms(
+        &self,
+        raw: &str,
+        hint_terms: &[String],
+        max_terms: usize,
+    ) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let raw = raw.to_lowercase();
+        let mut seen = std::collections::HashSet::new();
+        let mut terms = Vec::new();
+        let mut push_term = |term: String| {
+            if terms.len() < max_terms && seen.insert(term.to_lowercase()) {
+                terms.push(term);
+            }
+            terms.len() >= max_terms
+        };
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT term, aliases_json, context FROM gateway_vocabulary
+             WHERE enabled = 1 AND kind IN ('confirmed', 'custom')
+             ORDER BY kind ASC, count DESC, updated_at_ms DESC, normalized ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            }) {
+                for (term, aliases, context) in rows.flatten() {
+                    let Some(term) = sanitize_prompt_term(&term) else {
+                        continue;
+                    };
+                    let context_matches = context
+                        .as_deref()
+                        .is_none_or(|ctx| mentions_term(&raw, ctx));
+                    let aliases: Vec<String> = serde_json::from_str(&aliases).unwrap_or_default();
+                    let matched = mentions_term(&raw, &term)
+                        || (context_matches
+                            && aliases.iter().any(|alias| mentions_term(&raw, alias)));
+                    if matched && push_term(term) {
+                        return terms;
+                    }
+                }
+            }
+        }
+        for hint in hint_terms {
+            if let Some(hint) = allowed_hint(&conn, hint) {
+                if mentions_term(&raw, &hint) && push_term(hint) {
+                    break;
+                }
+            }
+        }
+        terms
     }
 
     fn read_delta(
@@ -468,6 +542,38 @@ impl VocabularyStore {
             entries,
         })
     }
+}
+
+fn allowed_hint(conn: &Connection, raw: &str) -> Option<String> {
+    let hint = sanitize_prompt_term(raw)?;
+    let enabled = conn
+        .query_row(
+            "SELECT enabled FROM gateway_vocabulary WHERE normalized = ?1",
+            [hint.to_lowercase()],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()
+        .ok()?;
+    (enabled != Some(false)).then_some(hint)
+}
+
+fn mentions_term(lowered_text: &str, term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    let term = term.to_lowercase();
+    let token_char = |ch: char| {
+        ch == '_'
+            || (ch.is_alphanumeric()
+                && !matches!(ch, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7ff}' | '\u{20000}'..='\u{323af}'))
+    };
+    let check_left = term.starts_with(token_char);
+    let check_right = term.ends_with(token_char);
+    lowered_text.match_indices(&term).any(|(start, matched)| {
+        let end = start + matched.len();
+        (!check_left || !lowered_text[..start].ends_with(token_char))
+            && (!check_right || !lowered_text[end..].starts_with(token_char))
+    })
 }
 
 pub fn sanitize_prompt_term(raw: &str) -> Option<String> {
@@ -541,6 +647,119 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sync_wire(store: &VocabularyStore, device: &str, payload: &str) -> VocabularySyncResponse {
+        store
+            .sync(device, serde_json::from_str(payload).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn legacy_refresh_cannot_publish_an_existing_tombstone_or_send_it_as_a_hint() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(
+            "UPDATE gateway_meta SET revision = 7;
+             INSERT INTO gateway_vocabulary
+                 (normalized, term, kind, enabled, updated_at_ms, revision)
+             VALUES ('alpha', 'Alpha', 'frequent', 0, 200, 7);",
+        )
+        .unwrap();
+        let store = VocabularyStore::init_connection(conn).unwrap();
+
+        // The wire format and on-disk tombstone are both from an older version.
+        let refresh = sync_wire(
+            &store,
+            "old-laptop",
+            r#"{"since_revision":6,"entries":[{
+                "term":"ALPHA","kind":"confirmed","enabled":true,"updated_at_ms":400,"count":10
+            }]}"#,
+        );
+        assert_eq!(refresh.upserted, 0);
+        assert_eq!((refresh.revision, refresh.total_active), (7, 0));
+        assert_eq!(refresh.entries.len(), 1);
+        assert!(!refresh.entries[0].enabled);
+        assert_eq!(refresh.entries[0].updated_at_ms, 200);
+        assert_eq!(
+            store.select_prompt_terms(&["ALPHA".into(), "LocalOverride".into()], 4),
+            ["LocalOverride"]
+        );
+    }
+
+    #[test]
+    fn explicit_enable_uses_the_observed_disable_revision_once() {
+        let store = VocabularyStore::open_in_memory().unwrap();
+        sync_wire(
+            &store,
+            "desktop",
+            r#"{"entries":[{"term":"Alpha","updated_at_ms":100}]}"#,
+        );
+        let disabled = sync_wire(
+            &store,
+            "desktop",
+            r#"{"entries":[
+            {"term":"Alpha","enabled":false,"updated_at_ms":200}
+        ]}"#,
+        );
+        assert_eq!((disabled.revision, disabled.total_active), (2, 0));
+        let laptop_pull = store.list_since(1).unwrap();
+        assert_eq!(laptop_pull.entries[0].revision, 2);
+        assert!(!laptop_pull.entries[0].enabled);
+
+        let enable = r#"{"since_revision":2,"entries":[
+            {"term":"ALPHA","kind":"custom","enabled":true,"updated_at_ms":150,"revision":2}
+        ]}"#;
+        let enabled = sync_wire(&store, "laptop", enable);
+        assert_eq!((enabled.revision, enabled.total_active), (3, 1));
+        assert_eq!(enabled.entries[0].term, "ALPHA");
+
+        let duplicate = sync_wire(&store, "laptop", enable);
+        assert_eq!((duplicate.revision, duplicate.upserted), (3, 0));
+        let disabled_again = sync_wire(
+            &store,
+            "desktop",
+            r#"{"entries":[
+            {"term":"ALPHA","enabled":false,"updated_at_ms":300}
+        ]}"#,
+        );
+        assert_eq!(
+            (disabled_again.revision, disabled_again.total_active),
+            (4, 0)
+        );
+        let replay = sync_wire(&store, "laptop", enable);
+        assert_eq!(
+            (replay.revision, replay.total_active, replay.upserted),
+            (4, 0, 0)
+        );
+        assert!(!replay.entries[0].enabled);
+    }
+
+    #[test]
+    fn cleanup_uses_only_terms_present_in_the_transcript() {
+        let store = VocabularyStore::open_in_memory().unwrap();
+        sync_wire(
+            &store,
+            "desktop",
+            r#"{"entries":[
+            {"term":"OpenAI","kind":"confirmed","aliases":["Open A I"],"context":"project"},
+            {"term":"React","kind":"custom"},
+            {"term":"RISC-V","kind":"custom"},
+            {"term":"PrivateName","kind":"custom","enabled":false},
+            {"term":"太极","kind":"custom"}
+        ]}"#,
+        );
+        assert_eq!(
+            store.select_cleanup_terms(
+                "Project Open A I, graceful reactions, PrivateName 和太极。LocalHint",
+                &["PrivateName".into(), "LocalHint".into(), "Unrelated".into()],
+                8,
+            ),
+            ["OpenAI", "太极", "LocalHint"]
+        );
+        assert!(store
+            .select_cleanup_terms("Open A I alone", &[], 8)
+            .is_empty());
+    }
 
     #[test]
     fn sync_deduplicates_merges_across_devices_and_supports_incremental_pull() {

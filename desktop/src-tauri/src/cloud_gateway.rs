@@ -1,7 +1,7 @@
 //! Self-hosted cloud dictation gateway client, Windows DPAPI device-token
 //! storage, and cross-device vocabulary synchronization.
 //!
-//! - Client holds ZERO upstream API keys (`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
+//! - Upstream API credentials are handled by the gateway.
 //! - Only `gateway_url` (in `AppSettings`) and DPAPI-encrypted `gateway-token.dpapi`
 //!   (in current Windows user `%APPDATA%`) are stored locally.
 //! - Live dictation sends audio frames while recording. If streaming is
@@ -26,11 +26,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 mod live;
+mod vocabulary_sync;
 pub(crate) use live::AudioRoute;
+use vocabulary_sync::{
+    PersistedSyncState, VocabularyKind, WireVocabularyEntry, WireVocabularySyncResponse,
+};
 
 const TOKEN_FILE: &str = "gateway-token.dpapi";
 const SYNC_STATE_FILE: &str = "gateway-vocab-sync.json";
-const MAX_STATE_BYTES: u64 = 512 * 1024;
+const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS: u64 = 2_500;
 const BASE_DICTATE_TIMEOUT_MS: u64 = 12_000;
 const MAX_DICTATE_TIMEOUT_MS: u64 = 25_000;
@@ -40,6 +44,7 @@ static GATEWAY_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
 static MULTIPART_SEQ: AtomicU64 = AtomicU64::new(1);
 static AUTO_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 static AUTO_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
+static VOCABULARY_SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 static GATEWAY_HTTP: Lazy<Result<reqwest::Client, &'static str>> = Lazy::new(|| {
     reqwest::Client::builder()
@@ -78,8 +83,6 @@ pub struct GatewayConnectionTestResult {
     pub device_id: Option<String>,
     pub asr_ready: bool,
     pub cleanup_ready: bool,
-    pub asr_model: Option<String>,
-    pub cleanup_model: Option<String>,
     pub vocabulary_revision: i64,
     pub vocabulary_count: u32,
     pub latency_ms: u64,
@@ -94,55 +97,12 @@ pub struct GatewayVocabularySyncResult {
     pub total_active: u32,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct PersistedSyncState {
-    #[serde(default)]
-    last_synced_revision: i64,
-    #[serde(default)]
-    last_synced_at_ms: Option<i64>,
-    #[serde(default)]
-    synced_active_count: u32,
-    #[serde(default)]
-    synced_terms: Vec<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct WireVocabularyEntry {
-    term: String,
-    kind: String,
-    #[serde(default)]
-    aliases: Vec<String>,
-    #[serde(default)]
-    context: Option<String>,
-    #[serde(default)]
-    count: u32,
-    #[serde(default = "default_true")]
-    enabled: bool,
-    #[serde(default)]
-    updated_at_ms: i64,
-    #[serde(default)]
-    revision: i64,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Deserialize)]
-struct WireVocabularySyncResponse {
-    revision: i64,
-    total_active: u32,
-    upserted: u32,
-    entries: Vec<WireVocabularyEntry>,
-}
-
 #[derive(Deserialize)]
 struct WireStatusResponse {
     device_id: String,
     asr_ready: bool,
-    cleanup_ready: bool,
-    asr_model: String,
-    cleanup_model: String,
+    #[serde(default)]
+    cleanup_configured: bool,
     vocabulary_revision: i64,
     vocabulary_count: u32,
 }
@@ -271,26 +231,86 @@ fn persist_token(app: &AppHandle, token: SecretBytes) -> Result<(), &'static str
     Ok(())
 }
 
-fn load_sync_state(app: &AppHandle) -> PersistedSyncState {
-    let Ok(path) = sync_state_path(app) else {
-        return PersistedSyncState::default();
-    };
-    let Ok(bytes) = read_small_file(&path, MAX_STATE_BYTES) else {
-        return PersistedSyncState::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+fn load_sync_state(app: &AppHandle) -> Result<PersistedSyncState, &'static str> {
+    let path = sync_state_path(app)?;
+    match std::fs::metadata(&path) {
+        Ok(_) => (),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PersistedSyncState::default());
+        }
+        Err(_) => return Err("gateway_storage_unavailable"),
+    }
+    let bytes = read_small_file(&path, MAX_STATE_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|_| "gateway_storage_invalid")
 }
 
 fn save_sync_state(app: &AppHandle, state: &PersistedSyncState) -> Result<(), &'static str> {
     let path = sync_state_path(app)?;
     let pending = path.with_extension("json.pending");
-    let bytes = serde_json::to_vec_pretty(state).map_err(|_| "gateway_storage_invalid")?;
+    let bytes = serde_json::to_vec(state).map_err(|_| "gateway_storage_invalid")?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err("gateway_storage_invalid");
+    }
     std::fs::write(&pending, bytes).map_err(|_| "gateway_storage_unavailable")?;
     if std::fs::rename(&pending, &path).is_err() {
         let _ = std::fs::remove_file(&pending);
         return Err("gateway_storage_unavailable");
     }
     Ok(())
+}
+
+fn read_vocabulary_for(app: &AppHandle, gateway_url: &str) -> Option<PersistedSyncState> {
+    let url = validate_gateway_url(gateway_url).ok()?;
+    let state = load_sync_state(app).ok()?;
+    (!url.is_empty() && state.gateway_url == url).then_some(state)
+}
+
+pub(crate) fn effective_custom_words(
+    app: &AppHandle,
+    gateway_url: &str,
+    manual_words: Vec<String>,
+) -> Vec<String> {
+    if let Some(state) = read_vocabulary_for(app, gateway_url) {
+        state.effective_words(manual_words)
+    } else {
+        manual_words
+    }
+}
+
+pub(crate) fn disabled_vocabulary_terms(app: &AppHandle) -> std::collections::BTreeSet<String> {
+    read_vocabulary_for(app, &get_settings(app).gateway_url)
+        .map(|state| state.disabled_words())
+        .unwrap_or_default()
+}
+
+fn update_vocabulary_intent(
+    app: &AppHandle,
+    update: impl FnOnce(&mut PersistedSyncState) -> bool,
+) -> Result<(), &'static str> {
+    let _lock = GATEWAY_IO
+        .lock()
+        .map_err(|_| "gateway_storage_unavailable")?;
+    let url = validate_gateway_url(&get_settings(app).gateway_url)?;
+    if !url.is_empty() {
+        let mut state = load_sync_state(app)?;
+        if state.gateway_url == url && update(&mut state) {
+            save_sync_state(app, &state)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn note_vocabulary_enable(app: &AppHandle, term: &str, enabled: bool) {
+    if let Err(code) = update_vocabulary_intent(app, |state| state.note_enable(term, enabled)) {
+        log::warn!("Could not save gateway vocabulary edit intent: {code}");
+    }
+}
+
+pub(crate) fn note_custom_words_changed(app: &AppHandle, before: &[String], after: &[String]) {
+    if let Err(code) = update_vocabulary_intent(app, |state| state.note_custom_words(before, after))
+    {
+        log::warn!("Could not save gateway custom words edit intent: {code}");
+    }
 }
 
 fn build_view(app: &AppHandle) -> CloudGatewayView {
@@ -304,7 +324,10 @@ fn build_view(app: &AppHandle) -> CloudGatewayView {
         } else {
             RecognitionMode::LocalOnly
         };
-    let sync = load_sync_state(app);
+    let sync = load_sync_state(app)
+        .ok()
+        .filter(|sync| sync.gateway_url.is_empty() || sync.gateway_url == url)
+        .unwrap_or_default();
     CloudGatewayView {
         recognition_mode: settings.recognition_mode,
         gateway_url: settings.gateway_url,
@@ -477,8 +500,6 @@ pub async fn test_cloud_gateway_connection(
             device_id: None,
             asr_ready: false,
             cleanup_ready: false,
-            asr_model: None,
-            cleanup_model: None,
             vocabulary_revision: 0,
             vocabulary_count: 0,
             latency_ms,
@@ -497,9 +518,7 @@ pub async fn test_cloud_gateway_connection(
         authenticated: true,
         device_id: Some(status.device_id),
         asr_ready: status.asr_ready,
-        cleanup_ready: status.cleanup_ready,
-        asr_model: Some(status.asr_model),
-        cleanup_model: Some(status.cleanup_model),
+        cleanup_ready: status.cleanup_configured,
         vocabulary_revision: status.vocabulary_revision,
         vocabulary_count: status.vocabulary_count,
         latency_ms,
@@ -538,6 +557,7 @@ pub fn schedule_auto_vocabulary_sync(app: &AppHandle) {
             tokio::time::sleep(Duration::from_millis(600)).await;
             let should_run = {
                 let Ok(_lock) = GATEWAY_IO.lock() else {
+                    AUTO_SYNC_RUNNING.store(false, Ordering::Release);
                     break;
                 };
                 let view = build_view(&app);
@@ -550,7 +570,13 @@ pub fn schedule_auto_vocabulary_sync(app: &AppHandle) {
             }
             if !AUTO_SYNC_PENDING.load(Ordering::Acquire) {
                 AUTO_SYNC_RUNNING.store(false, Ordering::Release);
-                break;
+                if !AUTO_SYNC_PENDING.load(Ordering::Acquire)
+                    || AUTO_SYNC_RUNNING
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                {
+                    break;
+                }
             }
         }
     });
@@ -560,7 +586,8 @@ async fn perform_vocabulary_sync(
     app: &AppHandle,
     full_sync: bool,
 ) -> Result<GatewayVocabularySyncResult, String> {
-    let (url, token, prev_state, custom_words) = {
+    let _sync = VOCABULARY_SYNC.lock().await;
+    let (url, token, mut prev_state, custom_words) = {
         let _lock = GATEWAY_IO
             .lock()
             .map_err(|_| "gateway_storage_unavailable")?;
@@ -570,7 +597,7 @@ async fn perform_vocabulary_sync(
             return Err("missing_gateway_url".into());
         }
         let token = load_token(app).map_err(str::to_string)?;
-        let prev_state = load_sync_state(app);
+        let prev_state = load_sync_state(app)?;
         (url, token, prev_state, settings.custom_words)
     };
 
@@ -581,82 +608,116 @@ async fn perform_vocabulary_sync(
     .await
     .map_err(|_| "vocabulary_unavailable".to_string())??;
 
-    let stamp = now_ms();
-    let mut entries: Vec<WireVocabularyEntry> = Vec::new();
+    // Pull the full directory before the first send. The legacy format did not
+    // retain disabled terms, and the legacy gateway accepted a stale upload as a restore.
+    let mut imported_local = 0u32;
+    if prev_state.gateway_url != url {
+        let initial = request_vocabulary_sync(&url, &token, 0, &[]).await?;
+        imported_local = prev_state.initialize(url.clone(), &custom_words, &initial);
+    }
 
+    let mut entries = Vec::new();
     for confirmed in snapshot.confirmed {
-        entries.push(WireVocabularyEntry {
-            term: confirmed.term,
-            kind: "confirmed".into(),
-            aliases: confirmed.aliases,
-            context: confirmed.context,
-            count: 2,
-            enabled: confirmed.enabled,
-            updated_at_ms: stamp,
-            revision: 0,
-        });
+        let mut entry = WireVocabularyEntry::new(
+            confirmed.term,
+            VocabularyKind::Confirmed,
+            2,
+            confirmed.enabled,
+        );
+        entry.aliases = confirmed.aliases;
+        entry.context = confirmed.context;
+        entries.push(entry);
     }
     for word in custom_words {
-        let trimmed = word.trim();
-        if !trimmed.is_empty() {
-            entries.push(WireVocabularyEntry {
-                term: trimmed.to_string(),
-                kind: "custom".into(),
-                aliases: Vec::new(),
-                context: None,
-                count: 2,
-                enabled: true,
-                updated_at_ms: stamp,
-                revision: 0,
-            });
-        }
+        entries.push(WireVocabularyEntry::new(
+            word,
+            VocabularyKind::Custom,
+            2,
+            true,
+        ));
     }
     for (term, count) in snapshot.liked_terms {
-        entries.push(WireVocabularyEntry {
+        entries.push(WireVocabularyEntry::new(
             term,
-            kind: "liked".into(),
-            aliases: Vec::new(),
-            context: None,
+            VocabularyKind::Liked,
             count,
-            enabled: true,
-            updated_at_ms: stamp,
-            revision: 0,
-        });
+            true,
+        ));
     }
     for (term, count) in snapshot.frequent_tech_terms {
-        entries.push(WireVocabularyEntry {
+        entries.push(WireVocabularyEntry::new(
             term,
-            kind: "frequent".into(),
-            aliases: Vec::new(),
-            context: None,
+            VocabularyKind::Frequent,
             count,
-            enabled: true,
-            updated_at_ms: stamp,
-            revision: 0,
-        });
+            true,
+        ));
     }
     for deleted_term in snapshot.deleted_terms {
-        entries.push(WireVocabularyEntry {
-            term: deleted_term,
-            kind: "frequent".into(),
-            aliases: Vec::new(),
-            context: None,
-            count: 1,
-            enabled: false,
-            updated_at_ms: stamp,
-            revision: 0,
-        });
+        entries.push(WireVocabularyEntry::new(
+            deleted_term,
+            VocabularyKind::Frequent,
+            1,
+            false,
+        ));
     }
 
-    let uploaded_candidates = entries.len().min(u32::MAX as usize) as u32;
+    let plan = prev_state.plan(entries, now_ms(), full_sync);
+    let uploaded_candidates = plan.entries.len().min(u32::MAX as usize) as u32;
     let since_revision = if full_sync {
         0
     } else {
         prev_state.last_synced_revision
     };
+    let sync_res = request_vocabulary_sync(&url, &token, since_revision, &plan.entries).await?;
+    let replacement = if sync_res.revision < since_revision {
+        Some(request_vocabulary_sync(&url, &token, 0, &[]).await?)
+    } else {
+        None
+    };
+    let authoritative = replacement.as_ref().unwrap_or(&sync_res);
 
+    {
+        let _lock = GATEWAY_IO
+            .lock()
+            .map_err(|_| "gateway_storage_unavailable")?;
+        if validate_gateway_url(&get_settings(app).gateway_url)? != url {
+            return Err("gateway_configuration_changed".into());
+        }
+        let current = load_sync_state(app)?;
+        let mut next_state = if current.gateway_url == url {
+            current
+        } else {
+            prev_state
+        };
+        imported_local +=
+            next_state.apply_remote(authoritative, full_sync || replacement.is_some());
+        if replacement.is_some() {
+            next_state.reset_acknowledged();
+        } else {
+            next_state.acknowledge(plan);
+        }
+        next_state.last_synced_at_ms = Some(now_ms());
+        save_sync_state(app, &next_state)?;
+        let _ = app.emit("cloud-gateway-updated", &build_view(app));
+    }
+
+    Ok(GatewayVocabularySyncResult {
+        uploaded_candidates,
+        upserted_remote: sync_res.upserted,
+        imported_local,
+        revision: authoritative.revision,
+        total_active: authoritative.total_active,
+    })
+}
+
+async fn request_vocabulary_sync(
+    url: &str,
+    token: &SecretBytes,
+    since_revision: i64,
+    entries: &[WireVocabularyEntry],
+) -> Result<WireVocabularySyncResponse, String> {
     let client = GATEWAY_HTTP.as_ref().map_err(|code| (*code).to_string())?;
-    let auth = bearer_header(&token).map_err(str::to_string)?;
+    let auth = bearer_header(token).map_err(str::to_string)?;
     let response = client
         .post(format!("{url}/v1/vocabulary/sync"))
         .header(reqwest::header::AUTHORIZATION, auth)
@@ -684,66 +745,10 @@ async fn perform_vocabulary_sync(
         return Err("gateway_http_error".into());
     }
 
-    let sync_res: WireVocabularySyncResponse = response
+    response
         .json()
         .await
-        .map_err(|_| "gateway_invalid_response".to_string())?;
-
-    let imported_local = {
-        let _lock = GATEWAY_IO
-            .lock()
-            .map_err(|_| "gateway_storage_unavailable")?;
-        let mut next_state = if full_sync {
-            PersistedSyncState::default()
-        } else {
-            load_sync_state(app)
-        };
-        let mut imported = 0u32;
-        let mut settings = get_settings(app);
-        let mut settings_changed = false;
-
-        for remote in &sync_res.entries {
-            next_state
-                .synced_terms
-                .retain(|t| !t.eq_ignore_ascii_case(&remote.term));
-            if remote.enabled {
-                if next_state.synced_terms.len() < 256 {
-                    next_state.synced_terms.push(remote.term.clone());
-                }
-                // Merge remote custom/confirmed terms into local custom_words so
-                // offline local SenseVoice / Whisper fallback also benefits.
-                if matches!(remote.kind.as_str(), "confirmed" | "custom")
-                    && settings.custom_words.len() < 200
-                    && !settings
-                        .custom_words
-                        .iter()
-                        .any(|w| w.eq_ignore_ascii_case(&remote.term))
-                {
-                    settings.custom_words.push(remote.term.clone());
-                    settings_changed = true;
-                    imported += 1;
-                }
-            }
-        }
-        if settings_changed {
-            write_settings(app, settings);
-        }
-        next_state.last_synced_revision = sync_res.revision;
-        next_state.last_synced_at_ms = Some(now_ms());
-        next_state.synced_active_count = sync_res.total_active;
-        save_sync_state(app, &next_state).map_err(str::to_string)?;
-        let view = build_view(app);
-        let _ = app.emit("cloud-gateway-updated", &view);
-        imported
-    };
-
-    Ok(GatewayVocabularySyncResult {
-        uploaded_candidates,
-        upserted_remote: sync_res.upserted,
-        imported_local,
-        revision: sync_res.revision,
-        total_active: sync_res.total_active,
-    })
+        .map_err(|_| "gateway_invalid_response".to_string())
 }
 
 /// Snapshot captured at recording start so an in-flight recording uses a frozen
@@ -753,11 +758,92 @@ pub(crate) struct GatewaySession {
     live: Option<live::Recording>,
 }
 
+/// Gateway credentials captured with the recording's cleanup preference.
+pub(crate) struct TextCleanupGateway {
+    url: String,
+    token: SecretBytes,
+}
+
+pub(crate) fn capture_text_cleanup(app: &AppHandle) -> Result<TextCleanupGateway, &'static str> {
+    let _lock = GATEWAY_IO
+        .lock()
+        .map_err(|_| "gateway_storage_unavailable")?;
+    let url = validate_gateway_url(&get_settings(app).gateway_url)?;
+    if url.is_empty() {
+        return Err("gateway_cleanup_unavailable");
+    }
+    Ok(TextCleanupGateway {
+        url,
+        token: load_token(app)?,
+    })
+}
+
+impl TextCleanupGateway {
+    pub(crate) async fn cleanup(
+        &self,
+        strength: CleanupStrength,
+        natural_paragraphs: bool,
+        raw: &str,
+        hint_terms: &[String],
+        budget_ms: u64,
+    ) -> Result<String, &'static str> {
+        if raw.len() > 64 * 1024 {
+            return Err("cleanup_text_too_large");
+        }
+        let client = GATEWAY_HTTP.as_ref().map_err(|reason| *reason)?;
+        let response = client
+            .post(format!("{}/v1/cleanup", self.url))
+            .header(reqwest::header::AUTHORIZATION, bearer_header(&self.token)?)
+            .json(&json!({ "raw_text": raw, "strength": strength,
+                "natural_paragraphs": natural_paragraphs, "hint_terms": hint_terms }))
+            .timeout(Duration::from_millis(budget_ms))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "cleanup_timeout"
+                } else {
+                    "cleanup_request_failed"
+                }
+            })?;
+        if !response.status().is_success() {
+            return Err(match response.status().as_u16() {
+                401 | 403 => "gateway_unauthorized",
+                404 => "gateway_cleanup_unavailable",
+                429 => "cleanup_upstream_rate_limited",
+                500..=599 => "cleanup_request_failed",
+                _ => "cleanup_http_error",
+            });
+        }
+        let wire = read_dictate_response(response)
+            .await
+            .map_err(|reason| match reason {
+                "gateway_timeout" => "cleanup_timeout",
+                "gateway_unreachable" => "cleanup_request_failed",
+                other => other,
+            })?;
+        if wire.raw_text != raw {
+            return Err("gateway_invalid_response");
+        }
+        if !wire.cleanup_applied {
+            return Err(match wire.fallback_reason.as_deref() {
+                Some("cleanup_timeout" | "cleanup_upstream_timeout") => "cleanup_timeout",
+                Some("cleanup_request_failed" | "cleanup_upstream_unreachable") => {
+                    "cleanup_request_failed"
+                }
+                Some("cleanup_upstream_rate_limited") => "cleanup_upstream_rate_limited",
+                Some("cleanup_not_configured") => "gateway_cleanup_unavailable",
+                _ => "gateway_cleanup_rejected",
+            });
+        }
+        dictation_cleanup::validate_cleanup_text(raw, &wire.formatted_text)
+    }
+}
+
 struct ActiveGatewaySession {
     gateway_url: String,
     token: SecretBytes,
     language: String,
-    cleanup_enabled: bool,
     strength: CleanupStrength,
     natural_paragraphs: bool,
 }
@@ -809,13 +895,12 @@ pub(crate) fn capture_session(app: &AppHandle, cleanup: &CleanupSession) -> Gate
     let Ok(token) = load_token(app) else {
         return GatewaySession::inactive();
     };
-    let (cleanup_enabled, strength, natural_paragraphs) = cleanup.gateway_preferences();
+    let (strength, natural_paragraphs) = cleanup.gateway_preferences();
     GatewaySession {
         active: Some(ActiveGatewaySession {
             gateway_url,
             token,
             language: settings.selected_language,
-            cleanup_enabled,
             strength,
             natural_paragraphs,
         }),
@@ -841,7 +926,8 @@ impl From<&ActiveGatewaySession> for DictateMetadata {
         };
         Self {
             language: active.language.clone(),
-            cleanup_enabled: active.cleanup_enabled,
+            // Gateways 0.2.x read this field at start and can still use Claude.
+            cleanup_enabled: false,
             strength,
             natural_paragraphs: active.natural_paragraphs,
             hint_terms: Vec::new(),
@@ -925,21 +1011,68 @@ pub(crate) async fn dictate_with_session(
     app: &AppHandle,
     session: &mut GatewaySession,
     samples: &[f32],
+    cleanup: &CleanupSession,
 ) -> Result<crate::actions::ProcessedTranscription, &'static str> {
     let active = session.active.as_ref().ok_or("gateway_not_active")?;
     let timeout_ms = dictate_timeout_ms(samples.len());
     let budget = Duration::from_millis(timeout_ms);
     let started = Instant::now();
+    let cleanup_sent = Arc::new(AtomicBool::new(false));
     if let Some(live) = session.live.take() {
         // Reserve at least half of the cloud budget for a batch retry if the
         // live socket stalls. Both paths still share one post-release budget.
         let live_budget = (budget / 2).min(MAX_LIVE_FINALIZE_TIMEOUT);
-        match live.finish(live_budget).await {
+        let (guard, request, blocked) = match cleanup.begin_gateway_cleanup() {
+            Ok((guard, cancellation)) => (
+                Some(guard),
+                Some(live::CleanupRequest {
+                    cancellation,
+                    sent: Arc::clone(&cleanup_sent),
+                }),
+                None,
+            ),
+            Err(reason) => (None, None, Some(reason)),
+        };
+        match live.finish(live_budget, request).await {
             Ok(wire) => {
                 log::debug!("Live dictation finalized");
-                return Ok(process_dictate_response(app, active, wire, timeout_ms));
+                if cleanup.mode_name() != "cloud" {
+                    return Ok(process_unpolished(app, wire, cleanup, false).await);
+                }
+                let (authorized, reason) = match guard {
+                    Some(guard) if cleanup_sent.load(Ordering::Acquire) => {
+                        let reason = wire.fallback_reason.as_deref().or_else(|| {
+                            (!wire.cleanup_applied).then_some("gateway_cleanup_unavailable")
+                        });
+                        if dictation_cleanup::finish_gateway_cleanup(app, guard, reason) {
+                            (true, None)
+                        } else {
+                            (false, Some("cloud_paused_during_cleanup"))
+                        }
+                    }
+                    Some(guard) if !guard.is_current() => {
+                        (false, Some("cloud_paused_during_cleanup"))
+                    }
+                    _ => (false, blocked.or(Some("gateway_cleanup_unavailable"))),
+                };
+                let result = process_dictate_response(app, wire, authorized, reason, timeout_ms);
+                if matches!(result.cleanup_outcome.as_str(), "off" | "cleaned") {
+                    dictation_cleanup::emit_status(app, "ready", None);
+                } else {
+                    dictation_cleanup::emit_status(app, "fallback", None);
+                }
+                return Ok(result);
             }
             Err(reason) => {
+                if cleanup_sent.load(Ordering::Acquire) {
+                    if let Some(guard) = guard {
+                        dictation_cleanup::finish_gateway_cleanup(
+                            app,
+                            guard,
+                            Some("cleanup_request_failed"),
+                        );
+                    }
+                }
                 log::debug!("Live dictation unavailable ({reason}); checking batch fallback");
             }
         }
@@ -951,7 +1084,35 @@ pub(crate) async fn dictate_with_session(
         budget.saturating_sub(started.elapsed()),
     )
     .await?;
-    Ok(process_dictate_response(app, active, wire, timeout_ms))
+    // When the socket may already have sent a cleanup authorization, the
+    // batch retry recovers recognition only. Otherwise it can use the same
+    // cancellable text-only route as local recognition.
+    if cleanup.mode_name() == "cloud" && !cleanup_sent.load(Ordering::Acquire) {
+        let remaining = budget.saturating_sub(started.elapsed());
+        let asr_ms = wire.asr_ms;
+        if let Ok(mut result) = tokio::time::timeout(
+            remaining,
+            crate::actions::process_with_session(app, &wire.raw_text, cleanup, true),
+        )
+        .await
+        {
+            result.gateway_asr_ms = Some(asr_ms);
+            return Ok(result);
+        }
+    }
+    Ok(process_unpolished(app, wire, cleanup, false).await)
+}
+
+async fn process_unpolished(
+    app: &AppHandle,
+    wire: WireDictateResponse,
+    cleanup: &CleanupSession,
+    allow_cloud: bool,
+) -> crate::actions::ProcessedTranscription {
+    let mut result =
+        crate::actions::process_with_session(app, &wire.raw_text, cleanup, allow_cloud).await;
+    result.gateway_asr_ms = Some(wire.asr_ms);
+    result
 }
 
 async fn dictate_batch(
@@ -974,7 +1135,7 @@ async fn dictate_batch(
         return Err("gateway_timeout");
     }
 
-    let mut response = client
+    let response = client
         .post(format!("{}/v1/dictate", active.gateway_url))
         .header(reqwest::header::AUTHORIZATION, auth)
         .header(reqwest::header::CONTENT_TYPE, content_type)
@@ -999,6 +1160,12 @@ async fn dictate_batch(
         });
     }
 
+    read_dictate_response(response).await
+}
+
+async fn read_dictate_response(
+    mut response: reqwest::Response,
+) -> Result<WireDictateResponse, &'static str> {
     let mut resp_bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|e| {
         if e.is_timeout() {
@@ -1018,14 +1185,15 @@ async fn dictate_batch(
 
 fn process_dictate_response(
     app: &AppHandle,
-    active: &ActiveGatewaySession,
     wire: WireDictateResponse,
+    authorized: bool,
+    blocked: Option<&'static str>,
     timeout_ms: u64,
 ) -> crate::actions::ProcessedTranscription {
     let prepared_raw = crate::vocabulary::apply_confirmed(app, &wire.raw_text);
     let (final_candidate, cleanup_outcome) = if wire.raw_text.trim().is_empty() {
         (String::new(), "off".to_string())
-    } else if wire.cleanup_applied {
+    } else if authorized && wire.cleanup_applied {
         // Run deterministic local safety guardrails against both raw and locally-aliased text.
         match dictation_cleanup::validate_cleanup_text(&wire.raw_text, &wire.formatted_text)
             .or_else(|_| {
@@ -1034,16 +1202,13 @@ fn process_dictate_response(
             Ok(valid) => (valid, "cleaned".to_string()),
             Err(guard_reason) => (prepared_raw.clone(), guard_reason.to_string()),
         }
-    } else if let Some(reason) = wire.fallback_reason {
-        (prepared_raw.clone(), reason)
     } else {
         (
             prepared_raw.clone(),
-            if active.cleanup_enabled {
-                "cleaned".to_string()
-            } else {
-                "off".to_string()
-            },
+            blocked
+                .map(str::to_owned)
+                .or(wire.fallback_reason)
+                .unwrap_or_else(|| "gateway_cleanup_unavailable".to_owned()),
         )
     };
 
@@ -1053,7 +1218,7 @@ fn process_dictate_response(
         final_text: final_text.clone(),
         post_processed_text: Some(final_text),
         post_process_prompt: None,
-        post_process_requested: active.cleanup_enabled,
+        post_process_requested: true,
         cleanup_ms: wire.cleanup_ms,
         cleanup_budget_ms: timeout_ms,
         cleanup_outcome,
