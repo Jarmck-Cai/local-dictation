@@ -99,6 +99,13 @@ function App() {
       }
     });
     void register<unknown>("paste-error", (payload) => {
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "clipboard_copied" in payload &&
+        payload.clipboard_copied === true
+      )
+        return; // The native recovery panel already confirms the copy.
       const code = pasteErrorCode(payload);
       toast.error(
         t(
@@ -190,6 +197,9 @@ function App() {
     );
   }
 
+  const statusAtTop = currentSection === "history";
+  const status = <DictationStatus key="status" atTop={statusAtTop} />;
+
   return (
     <DictationDataProvider>
       <div
@@ -201,13 +211,19 @@ function App() {
           activeSection={currentSection}
           onSectionChange={setCurrentSection}
         />
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          <header className="qs-page-header shrink-0">
-            <h1 className="font-semibold text-2xl">
-              {t(SECTIONS_CONFIG[currentSection].labelKey)}
-            </h1>
-          </header>
+        <main
+          className={`flex-1 min-w-0 flex flex-col overflow-hidden${statusAtTop ? " qs-home-active" : ""}`}
+        >
+          {!statusAtTop && currentSection !== "meetings" && (
+            <header key="title" className="qs-page-header shrink-0">
+              <h1 className="qs-page font-semibold text-2xl">
+                {t(SECTIONS_CONFIG[currentSection].labelKey)}
+              </h1>
+            </header>
+          )}
+          {statusAtTop && status}
           <div
+            key="content"
             ref={scrollRef}
             className={`qs-content flex-1 overflow-y-auto${currentSection === "meetings" ? " qs-meeting-container" : ""}`}
           >
@@ -235,22 +251,34 @@ function App() {
                 </div>
               </div>
             )}
-            {Object.entries(SECTIONS_CONFIG).map(([id, section]) => {
-              const Section = section.component;
+            {(Object.keys(SECTIONS_CONFIG) as SidebarSection[]).map((id) => {
+              const Section =
+                id === "history" ? null : SECTIONS_CONFIG[id].component;
               return (
                 <div
                   key={id}
                   hidden={currentSection !== id}
                   className={
-                    id === "meetings" ? "qs-meeting-section" : undefined
+                    id === "meetings"
+                      ? "qs-meeting-section"
+                      : id === "history"
+                        ? "qs-history-section"
+                        : undefined
                   }
                 >
-                  <Section />
+                  {Section ? (
+                    <Section />
+                  ) : (
+                    <SECTIONS_CONFIG.history.component
+                      active={statusAtTop}
+                      onOpenUsage={() => setCurrentSection("usage")}
+                    />
+                  )}
                 </div>
               );
             })}
           </div>
-          <DictationStatus />
+          {!statusAtTop && status}
         </main>
       </div>
     </DictationDataProvider>

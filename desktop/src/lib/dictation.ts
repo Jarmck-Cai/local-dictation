@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export const RECOGNITION_MODEL_ID = "sense-voice-int8";
 export const DICTATION_CONFIG_REFRESH = "dictation-config-refresh";
 
-export type CleanupMode = "claude" | "local" | "off";
+export type CleanupMode = "cloud" | "local" | "off";
 export type CleanupStrength = "faithful" | "light" | "clear";
 
 export interface DictationConfig {
@@ -15,10 +15,7 @@ export interface DictationConfig {
   natural_paragraphs: boolean;
 }
 
-// Credentials never cross this read interface. Only a configuration flag does.
-export interface DictationConfigView extends DictationConfig {
-  claude_key_configured: boolean;
-}
+export type DictationConfigView = DictationConfig;
 
 export interface CleanupStatus {
   stage: "cleaning" | "ready" | "fallback";
@@ -34,6 +31,4 @@ export const dictationCommands = {
     window.dispatchEvent(new Event(DICTATION_CONFIG_REFRESH));
     return view;
   },
-  setClaudeKey: (key: string) => invoke<void>("set_claude_api_key", { key }),
-  clearClaudeKey: () => invoke<void>("clear_claude_api_key"),
 };

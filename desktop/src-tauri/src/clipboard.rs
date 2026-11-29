@@ -1,5 +1,5 @@
 use crate::actions::paste_delivery::clipboard_submission;
-use crate::actions::paste_delivery::Submission;
+use crate::actions::paste_delivery::{PasteFailure, Submission};
 use crate::dictation_lifecycle::normalize_output;
 use crate::input::{self, EnigoState};
 #[cfg(target_os = "linux")]
@@ -37,6 +37,16 @@ fn write_text_to_clipboard(app_handle: &AppHandle, text: &str) -> Result<(), Str
         info!("Using wl-copy for clipboard write on Wayland");
         return write_clipboard_via_wl_copy(text);
     }
+
+    #[cfg(target_os = "windows")]
+    let normalized_crlf;
+    #[cfg(target_os = "windows")]
+    let text = if text.contains('\n') && !text.contains("\r\n") {
+        normalized_crlf = text.replace('\n', "\r\n");
+        normalized_crlf.as_str()
+    } else {
+        text
+    };
 
     app_handle
         .clipboard()
@@ -795,7 +805,7 @@ fn validate_paste_method(paste_method: PasteMethod) -> Result<(), String> {
 }
 
 pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
-    paste_with_cancellation(text, app_handle, || false, true).map(|_| ())
+    paste_with_cancellation(text, app_handle, || false, true, &mut false).map(|_| ())
 }
 
 /// A cancelled automatic task must never inject after a clipboard/keyboard wait.
@@ -803,10 +813,16 @@ pub(crate) fn paste_cancellable(
     text: String,
     app_handle: AppHandle,
     is_cancelled: impl Fn() -> bool,
-) -> Result<Submission, String> {
+) -> Result<Submission, PasteFailure> {
     // Windows automatic tasks use the synchronous protected transaction below,
     // including cancellation and restoration before the worker releases its guard.
-    paste_with_cancellation(text, app_handle, is_cancelled, false)
+    let mut clipboard_copied = false;
+    paste_with_cancellation(text, app_handle, is_cancelled, false, &mut clipboard_copied).map_err(
+        |code| PasteFailure {
+            code,
+            clipboard_copied,
+        },
+    )
 }
 
 #[cfg(target_os = "windows")]
@@ -816,6 +832,7 @@ fn paste_automatic_windows(
     paste_method: PasteMethod,
     clipboard_handling: ClipboardHandling,
     is_cancelled: &impl Fn() -> bool,
+    clipboard_copied: &mut bool,
 ) -> Result<Submission, String> {
     with_enigo(app_handle, |enigo| {
         if is_cancelled() {
@@ -828,13 +845,16 @@ fn paste_automatic_windows(
         };
         let copy_on_failure_baseline = (clipboard_handling == ClipboardHandling::CopyOnFailure)
             .then(crate::protected_paste::ClipboardBaseline::capture);
-        let retain_early_failure = |error: String| -> Result<Submission, String> {
+        let retain_early_failure = |error: String, clipboard_copied: &mut bool| {
             if let Some(baseline) = copy_on_failure_baseline {
                 if error != "manual_paste_cancelled"
                     && error != "manual_paste_clipboard_changed"
                     && error != "rdp_input_submitted_copy_failed"
                 {
-                    let _ = crate::protected_paste::copy_if_unchanged(text, baseline, is_cancelled);
+                    *clipboard_copied = matches!(
+                        crate::protected_paste::copy_if_unchanged(text, baseline, is_cancelled),
+                        Ok(true)
+                    );
                 }
             }
             Err(error)
@@ -842,11 +862,11 @@ fn paste_automatic_windows(
         match crate::manual_paste::wait_before_automatic(app_handle, is_cancelled) {
             Ok(()) => {}
             Err(code) if code == "manual_paste_cancelled" => return Ok(Submission::Cancelled),
-            Err(code) => return retain_early_failure(code),
+            Err(code) => return retain_early_failure(code, clipboard_copied),
         }
         let target = match crate::rdp_input::platform::capture() {
             Ok(target) => target,
-            Err(code) => return retain_early_failure(code),
+            Err(code) => return retain_early_failure(code, clipboard_copied),
         };
         if let Some(target) = target {
             return match submit_mstsc(
@@ -858,7 +878,7 @@ fn paste_automatic_windows(
             ) {
                 Ok(()) => Ok(Submission::UnicodeSubmitted),
                 Err(code) if code == "manual_paste_cancelled" => Ok(Submission::Cancelled),
-                Err(code) => retain_early_failure(code),
+                Err(code) => retain_early_failure(code, clipboard_copied),
             };
         }
         let prepared = std::cell::RefCell::new(None);
@@ -883,6 +903,7 @@ fn paste_automatic_windows(
             },
             is_cancelled,
             retention,
+            clipboard_copied,
         ) {
             Ok(true) => Ok(Submission::ClipboardReadObserved),
             Ok(false) => Err("automatic_paste_unconfirmed".into()),
@@ -896,7 +917,7 @@ fn paste_automatic_windows(
                         | "manual_paste_unavailable"
                 ) =>
             {
-                retain_early_failure(code)
+                retain_early_failure(code, clipboard_copied)
             }
             Err(code) => Err(code),
         }
@@ -934,6 +955,7 @@ fn paste_with_cancellation(
     app_handle: AppHandle,
     is_cancelled: impl Fn() -> bool,
     allow_reliable: bool,
+    clipboard_copied: &mut bool,
 ) -> Result<Submission, String> {
     if is_cancelled() {
         return Ok(Submission::Cancelled);
@@ -988,6 +1010,7 @@ fn paste_with_cancellation(
                     paste_method,
                     settings.clipboard_handling,
                     &is_cancelled,
+                    clipboard_copied,
                 );
             }
             // Debug-gated receipt-sequenced paste (#502): restore the clipboard
@@ -1023,7 +1046,7 @@ fn paste_with_cancellation(
                     if settings.clipboard_handling == ClipboardHandling::CopyOnFailure
                         && !is_cancelled()
                     {
-                        let _ = write_text_to_clipboard(&app_handle, &text);
+                        *clipboard_copied = write_text_to_clipboard(&app_handle, &text).is_ok();
                     }
                     return Err(error);
                 }

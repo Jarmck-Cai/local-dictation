@@ -15,89 +15,68 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = r'''
 #[cfg(test)] mod regression {
 use super::policy::*;
-fn up() -> State { let mut s = State::new(); s.baseline(0); s }
-#[test] fn observed_up_then_isolated_f22_latch_stops_blocking_after_two_synchronized_rounds() {
-    let mut s = up(); assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Held);
-    assert_eq!(s.query(false, 1 << 9, 0, 149), Decision::Held);
-    assert_eq!(s.query(false, 1 << 9, 0, 150), Decision::Ready);
-}
 #[test] fn physical_f22_blocks_even_when_unbound_or_async_is_zero() {
-    let mut s = up(); s.raw(1, Some(9), true);
-    assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Held);
-    assert_eq!(s.query(false, 0, 0, 200), Decision::Held);
+    let mut s = State::new(); s.raw(1, Some(9), true);
+    assert_eq!(s.query(false, 1 << 9, 0), Decision::Held);
+    assert_eq!(s.query(false, 0, 0), Decision::Held);
 }
 #[test] fn configured_high_key_always_blocks_the_async_high() {
-    let mut s = up(); s.query(false, 1 << 9, 1 << 9, 0);
-    assert_eq!(s.query(false, 1 << 9, 1 << 9, 100), Decision::Held);
+    let s = State::new();
+    assert_eq!(s.query(false, (1 << 7) | (1 << 9), 1 << 9), Decision::Held);
 }
-#[test] fn startup_high_without_an_up_anchor_remains_unknown() {
-    let mut s = State::new();
-    assert_eq!(s.query(false, 1 << 9, 0, 0), Decision::Unknown);
-    assert_eq!(s.query(false, 1 << 9, 0, 10000), Decision::Unknown);
-}
-#[test] fn an_unknown_device_break_cannot_certify_another_preexisting_hold_is_up() {
-    let mut s = State::new(); s.raw(1, Some(9), false);
-    assert_eq!(s.query(false, 1 << 9, 0, 0), Decision::Unknown);
-    assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Unknown);
-}
-#[test] fn reset_cannot_keep_a_stale_known_up_authorization() {
-    let mut s = up(); s.query(false, 1 << 9, 0, 0); s.reset();
-    assert_eq!(s.query(false, 1 << 9, 0, 200), Decision::Unknown);
+#[test] fn unbound_f20_or_f22_at_startup_does_not_delay_paste() {
+    let s = State::new();
+    for key in 0..12 { assert_eq!(s.query(false, 1 << key, 0), Decision::Ready); }
+    assert_eq!(s.query(false, (1 << 7) | (1 << 9), 0), Decision::Ready);
 }
 #[test] fn raw_read_or_registration_failure_never_relaxes_a_high_key() {
-    let mut s = up(); s.query(false, 1 << 9, 0, 0); s.fail();
-    assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Unknown);
+    let mut s = State::new(); s.fail();
+    assert_eq!(s.query(false, 1 << 9, 0), Decision::Unknown);
 }
 #[test] fn released_devices_do_not_consume_slots_for_a_later_real_physical_hold() {
-    let mut s = up();
+    let mut s = State::new();
     for id in 1..=32 { s.raw(id, Some(9), true); s.raw(id, Some(9), false); }
     s.raw(33, Some(9), true);
-    assert_eq!(s.query(false, 0, 0, 100), Decision::Held);
+    assert_eq!(s.query(false, 0, 0), Decision::Held);
 }
 #[test] fn genuine_simultaneous_device_overflow_remains_unknown_after_tracked_keys_release() {
-    let mut s=up(); for id in 1..=33 { s.raw(id,Some(9),true); }
+    let mut s=State::new(); for id in 1..=33 { s.raw(id,Some(9),true); }
     for id in 1..=32 { s.raw(id,Some(9),false); }
-    assert_eq!(s.query(false,0,0,100),Decision::Unknown);
+    assert_eq!(s.query(false,0,0),Decision::Unknown);
 }
 #[test] fn a_raw_read_failure_never_certifies_all_physical_keys_released() {
-    let mut s=up(); s.fail(); assert_eq!(s.query(false,0,0,100),Decision::Unknown);
+    let mut s=State::new(); s.fail(); assert_eq!(s.query(false,0,0),Decision::Unknown);
 }
 #[test] fn ordinary_key_and_modifier_protection_is_unchanged() {
-    let mut s = up(); assert_eq!(s.query(true, 0, 0, 100), Decision::Held);
-    assert_eq!(s.query(true, 1 << 9, 0, 200), Decision::Held);
+    let s = State::new(); assert_eq!(s.query(true, 0, 0), Decision::Held);
+    assert_eq!(s.query(true, 1 << 9, 0), Decision::Held);
 }
-#[test] fn raw_make_and_break_between_rounds_invalidates_the_old_candidate() {
-    let mut s = up(); s.query(false, 1 << 9, 0, 0);
-    s.raw(1, Some(9), true); s.raw(1, Some(9), false);
-    assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Held);
-    assert_eq!(s.query(false, 1 << 9, 0, 150), Decision::Ready);
-}
-#[test] fn even_an_unretained_ordinary_raw_event_invalidates_the_candidate() {
-    let mut s = up(); s.query(false, 1 << 9, 0, 0); s.raw(1, None, true);
-    assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Held);
+#[test] fn last_device_release_allows_the_same_unbound_async_bit_without_delay() {
+    let mut s = State::new(); s.raw(1, Some(9), true);
+    assert_eq!(s.query(false, 1 << 9, 0), Decision::Held);
+    s.raw(1, Some(9), false);
+    assert_eq!(s.query(false, 1 << 9, 0), Decision::Ready);
 }
 #[test] fn two_devices_and_autorepeat_do_not_clear_another_physical_hold() {
-    let mut s = up(); s.raw(1, Some(9), true); s.raw(1, Some(9), true);
+    let mut s = State::new(); s.raw(1, Some(9), true); s.raw(1, Some(9), true);
     s.raw(2, Some(9), true); s.raw(1, Some(9), false);
-    assert_eq!(s.query(false, 0, 0, 0), Decision::Held);
-    s.remove_device(1); assert_eq!(s.query(false, 1 << 9, 0, 100), Decision::Held);
-    s.raw(2, Some(9), false); s.baseline(0);
-    assert_eq!(s.query(false, 0, 0, 200), Decision::Ready);
+    assert_eq!(s.query(false, 0, 0), Decision::Held);
+    s.remove_device(1); assert_eq!(s.query(false, 1 << 9, 0), Decision::Held);
+    s.raw(2, Some(9), false);
+    assert_eq!(s.query(false, 0, 0), Decision::Ready);
 }
-#[test] fn high_set_changes_restart_the_full_stability_window() {
-    let mut s = up(); s.query(false, 1 << 9, 0, 0);
-    assert_eq!(s.query(false, (1 << 9) | 1, 0, 100), Decision::Held);
-    assert_eq!(s.query(false, (1 << 9) | 1, 0, 150), Decision::Ready);
+#[test] fn device_removal_clears_only_the_disconnected_devices_hold() {
+    let mut s = State::new(); s.raw(1, Some(9), true);
+    s.remove_device(2); assert_eq!(s.query(false, 1 << 9, 0), Decision::Held);
+    s.remove_device(1); assert_eq!(s.query(false, 1 << 9, 0), Decision::Ready);
 }
 #[test] fn only_high_function_bindings_are_classified() {
     assert_eq!(configured_mask(["alt_left+F22", "ctrl+f13", "F24"]), (1<<9)|1|(1<<11));
     assert_eq!(configured_mask(["f12", "shift+f8", "alt_left+super_left"]), 0);
 }
-#[test] fn arrival_removal_and_excess_devices_fail_conservatively() {
-    let mut s = up(); s.query(false, 1<<9, 0, 0); s.remove_device(99);
-    assert_eq!(s.query(false, 1<<9, 0, 100), Decision::Unknown);
-    let mut s = up(); for id in 1..=33 { s.raw(id, Some(9), true); }
-    assert_ne!(s.query(false, 1<<9, 0, 100), Decision::Ready);
+#[test] fn a_key_event_without_a_device_does_not_authorize_a_residual() {
+    let mut s = State::new(); s.raw(0, Some(9), true);
+    assert_eq!(s.query(false, 1 << 9, 0), Decision::Unknown);
 }
 }
 '''
@@ -107,8 +86,7 @@ LEGACY_TEST = r'''
 unsafe fn GetForegroundWindow() -> *mut std::ffi::c_void { 1usize as _ }
 unsafe fn GetAsyncKeyState(vk: i32) -> i16 { if vk == 0x85 { i16::MIN } else { 0 } }
 #[test] fn known_up_raw_f22_remains_up_but_async_latch_must_not_block_output() {
-    // A trusted raw-up anchor and two synchronized 50ms rounds are part of the
-    // new contract; the legacy aggregate cannot consume either observation.
+    // The legacy aggregate cannot separate an unbound residual from a real hold.
     assert_eq!(any_keyboard_key_down(), Ok(false));
 }
 '''
@@ -120,6 +98,7 @@ use std::cell::Cell;
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
 use std::collections::VecDeque;
+use super::policy::{self, KeyboardBlock};
 const UNAVAILABLE: &str = "keyboard_unavailable";
 const TOKEN_LIFETIME: Duration = Duration::from_millis(100);
 const DRAIN_LIMIT: usize = 256;
@@ -156,7 +135,7 @@ struct Global;
 impl Global { fn get(&self) -> Option<&'static Result<Observer, &'static str>> { Some(&OBS) } }
 static OBSERVER: Global = Global;
 unsafe fn GetForegroundWindow() -> HWND { HWND(1) }
-fn ordinary_down() -> bool { ORDINARY.load(Ordering::Relaxed) }
+fn ordinary_down() -> Option<i32> { ORDINARY.load(Ordering::Relaxed).then_some(0x12) }
 fn async_high() -> u16 { HIGH.load(Ordering::Relaxed) }
 unsafe fn PeekMessageW(message: &mut MSG, _: Option<HWND>, minimum: u32, maximum: u32, _: u32) -> Bool {
     PEEKS.fetch_add(1,Ordering::Relaxed);
@@ -236,29 +215,31 @@ fn reset() {
 #[test] fn final_fast_check_rejects_new_physical_generation_new_binding_and_ordinary_key() {
     let _lock = LOCK.lock().unwrap(); reset(); HIGH.store(1<<9,Ordering::Relaxed);
     let p = Prepared { generation:1,high:1<<9,at:Instant::now() };
-    assert_eq!(fast_check(&p,0),Ok(false));
-    assert_eq!(fast_check(&p,1<<9),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(None));
+    assert_eq!(fast_check(&p,1<<9),Ok(Some(KeyboardBlock::BoundFunctionKeys(1<<9))));
     OBS.as_ref().unwrap().generation.store(2,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::ObservationChanged { pressed:0, released:0 })));
     HIGH.store(0,Ordering::Relaxed);
+    let reason = fast_check(&p,0).unwrap().unwrap();
+    assert_eq!(reason.to_string(), "reason=keyboard_observation_changed pressed=none released=F22");
     let clear_token = Prepared { generation:1,high:0,at:Instant::now() };
-    assert_eq!(fast_check(&clear_token,0),Ok(true), "physical raw down invalidates proof even after a software key-up made async zero");
+    assert_eq!(fast_check(&clear_token,0),Ok(Some(KeyboardBlock::ObservationChanged { pressed:0, released:0 })), "physical raw down invalidates proof even after a software key-up made async zero");
     OBS.as_ref().unwrap().generation.store(1,Ordering::Relaxed); ORDINARY.store(true,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::AsyncKey(0x12))));
 }
 #[test] fn final_fast_check_rejects_expired_token_stopped_thread_or_changed_high_set() {
     let _lock = LOCK.lock().unwrap(); reset();
     let mut p = Prepared { generation:1,high:0,at:Instant::now()-Duration::from_millis(101) };
-    assert_eq!(fast_check(&p,0),Ok(true)); p.at=Instant::now();
-    HIGH.store(1<<9,Ordering::Relaxed); assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::SnapshotExpired))); p.at=Instant::now();
+    HIGH.store(1<<9,Ordering::Relaxed); assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::FunctionKeysChanged { pressed:1<<9, released:0 })));
     HIGH.store(0,Ordering::Relaxed); OBS.as_ref().unwrap().alive.store(false,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::ObserverStopped)));
 }
 #[test] fn missing_observer_fallback_never_relaxes_any_high_key() {
     let _lock = LOCK.lock().unwrap(); reset();
     let p = Prepared { generation:0,high:0,at:Instant::now() };
-    assert_eq!(fast_check(&p,0),Ok(false)); HIGH.store(1<<9,Ordering::Relaxed);
-    assert_eq!(fast_check(&p,0),Ok(true));
+    assert_eq!(fast_check(&p,0),Ok(None)); HIGH.store(1<<9,Ordering::Relaxed);
+    assert_eq!(fast_check(&p,0),Ok(Some(KeyboardBlock::FunctionKeysChanged { pressed:1<<9, released:0 })));
 }
 }
 '''
@@ -266,9 +247,14 @@ fn reset() {
 GRACE_TESTS = r'''
 #[cfg(test)] mod grace {
 #![allow(private_interfaces)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
+use super::policy::{KeyboardBlock, PrepareError};
 thread_local! { static CLOCK: Cell<u64> = const { Cell::new(0) }; static RELEASE: Cell<u64> = const { Cell::new(0) }; }
+thread_local! { static LOGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) }; }
+fn log_keyboard_block(stage: &str, detail: impl std::fmt::Display) {
+    LOGS.with(|logs| logs.borrow_mut().push(format!("{stage} {detail}")));
+}
 #[derive(Clone,Copy,PartialEq,Eq,PartialOrd,Ord)] struct Instant(u64);
 impl Instant { fn now() -> Self { Self(CLOCK.with(Cell::get)) } }
 impl std::ops::Add<Duration> for Instant { type Output=Self; fn add(self,d:Duration)->Self { Self(self.0+d.as_millis() as u64) } }
@@ -277,7 +263,17 @@ struct AppHandle;
 mod settings { pub(super) fn get_settings(_: &super::AppHandle) {} }
 mod keyboard { pub const CANCELLED: &str="manual_paste_cancelled"; }
 const RELEASE_POLL: Duration=Duration::from_millis(10);
-fn any_keyboard_key_down_for_settings(_: &()) -> Result<bool,&'static str> { Ok(CLOCK.with(Cell::get)<RELEASE.with(Cell::get)) }
+fn bound_high_keys(_: &()) -> u16 { 0 }
+mod keyboard_state_windows {
+    use super::*;
+    pub(super) fn prepare(_: u16) -> Result<(), PrepareError> {
+        if CLOCK.with(Cell::get) < RELEASE.with(Cell::get) {
+            Err(PrepareError::Held(KeyboardBlock::AsyncKey(0x12)))
+        } else {
+            Ok(())
+        }
+    }
+}
 // REAL_RELEASE_WAIT
 // REAL_AUTOMATIC_WAIT
 #[test] fn actual_auto_grace_allows_release_before_borrowing_clipboard() {
@@ -287,11 +283,18 @@ fn any_keyboard_key_down_for_settings(_: &()) -> Result<bool,&'static str> { Ok(
     CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(550));
     assert_eq!(wait_before_automatic(&AppHandle,||false),Ok(()));
     assert_eq!(CLOCK.with(Cell::get),550);
+    LOGS.with(|logs| assert!(logs.borrow().is_empty()));
 }
 #[test] fn actual_auto_grace_has_an_800ms_deadline_without_keys_or_clipboard() {
     CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(1000));
     assert_eq!(wait_before_automatic(&AppHandle,||false),Err("keys_held".into()));
     assert_eq!(CLOCK.with(Cell::get),800);
+    LOGS.with(|logs| assert_eq!(*logs.borrow(), ["release_wait_timeout reason=async_key_down key=Alt vk=0x12"]));
+}
+#[test] fn actual_auto_grace_reports_deadline_when_the_final_sample_has_no_hold() {
+    CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(800));
+    assert_eq!(wait_before_automatic(&AppHandle,||false),Err("keys_held".into()));
+    LOGS.with(|logs| assert_eq!(*logs.borrow(), ["release_wait_timeout reason=no_blocking_key_at_deadline"]));
 }
 #[test] fn actual_auto_grace_cancel_does_not_wait_until_the_deadline() {
     CLOCK.with(|c|c.set(0)); RELEASE.with(|c|c.set(1000));
@@ -307,8 +310,8 @@ REQUEST_TESTS = r'''
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64,Ordering};
 use std::time::Duration;
-use super::policy::{State,Decision};
-const UNAVAILABLE:&str="keyboard_unavailable";
+use super::policy::{self, State, Decision, KeyboardBlock, PrepareError};
+const UNAVAILABLE:PrepareError=PrepareError::Unavailable;
 const QS_RAWINPUT:u32=1024;
 thread_local! {
  static NOW:Cell<u64>=const {Cell::new(0)};
@@ -325,9 +328,10 @@ struct Prepared { generation:u64, high:u16, at:Instant }
 struct Request { deadline:Instant, bound:u16 }
 struct Context { state:RefCell<State>, generation:AtomicU64 }
 impl Context {
- fn new(anchored:bool)->Self {let mut state=State::new();if anchored {state.baseline(0)} Self{state:RefCell::new(state),generation:AtomicU64::new(1)}}
- fn fail(&self) {self.generation.fetch_add(1,Ordering::AcqRel);self.state.borrow_mut().fail();}
- fn revoke(&self) {self.generation.fetch_add(1,Ordering::AcqRel); /* REAL_STATE_REVOKE */ }
+ fn new()->Self {Self{state:RefCell::new(State::new()),generation:AtomicU64::new(1)}}
+ fn changed(&self) {self.generation.fetch_add(1,Ordering::AcqRel);}
+ fn fail(&self) {self.changed();self.state.borrow_mut().fail();}
+ // REAL_RESET
 }
 fn ours(_:HWND)->bool {true}
 fn drain_raw(_:HWND,context:&Context)->bool {
@@ -337,73 +341,83 @@ fn drain_raw(_:HWND,context:&Context)->bool {
  true
 }
 fn async_high()->u16 {HIGH.with(Cell::get)}
-fn ordinary_down()->bool {
+fn ordinary_down()->Option<i32> {
+ if AFTER_SCAN_DEADLINE.with(|flag|flag.replace(false)) {NOW.with(|clock|clock.set(200));}
  if PENDING_ON_SCAN.with(|flag|flag.replace(false)) {PENDING.with(|flag|flag.set(true));}
  if CHANGE_ON_SCAN.with(|flag|flag.replace(false)) {ACTIVE.with(|ptr|unsafe {(&*ptr.get()).generation.fetch_add(1,Ordering::AcqRel);});}
- false
+ None
 }
 unsafe fn GetQueueStatus(_:u32)->u32 {if PENDING.with(Cell::get) {1<<16} else {0}}
-fn process(context:&Context,deadline:u64)->Result<Prepared,&'static str> {
- let request=Request{deadline:Instant(deadline),bound:0};let hwnd=HWND;let began=Instant(0);
+fn process(context:&Context,deadline:u64)->Result<Prepared,PrepareError> {
+ let request=Request{deadline:Instant(deadline),bound:0};let hwnd=HWND;
  ACTIVE.with(|ptr|ptr.set(context as *const _));
  // REAL_REQUEST_BRANCH
  result
 }
 #[test] fn a_late_request_is_rejected_but_the_next_fresh_all_up_request_recovers() {
- let context=Context::new(true);NOW.with(|c|c.set(100));
+ let context=Context::new();NOW.with(|c|c.set(100));
  assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(101));assert!(process(&context,200).is_ok());
 }
 #[test] fn pending_raw_rejects_this_round_but_fresh_drain_recovers() {
- let context=Context::new(true);NOW.with(|c|c.set(100));PENDING_ON_SCAN.with(|c|c.set(true));
+ let context=Context::new();NOW.with(|c|c.set(100));PENDING_ON_SCAN.with(|c|c.set(true));
  assert_eq!(process(&context,200).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(101));assert!(process(&context,200).is_ok());
 }
 #[test] fn generation_change_rejects_only_that_request() {
- let context=Context::new(true);NOW.with(|c|c.set(100));CHANGE_ON_SCAN.with(|c|c.set(true));
+ let context=Context::new();NOW.with(|c|c.set(100));CHANGE_ON_SCAN.with(|c|c.set(true));
  assert_eq!(process(&context,200).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(101));assert!(process(&context,200).is_ok());
 }
 #[test] fn deadline_after_scan_is_rejected_without_permanent_failure() {
- let context=Context::new(true);NOW.with(|c|c.set(100));
+ let context=Context::new();NOW.with(|c|c.set(100));
  // The source expression's post-scan deadline branch is also exercised by
- // a scripted clock change in ordinary_down (installed by the generator).
+ // a scripted clock change in ordinary_down.
  AFTER_SCAN_DEADLINE.with(|flag|flag.set(true));
  assert_eq!(process(&context,120).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(201));assert!(process(&context,300).is_ok());
 }
-#[test] fn virtual_f22_high_retains_its_up_anchor_across_a_soft_timeout() {
- let context=Context::new(true);HIGH.with(|c|c.set(1<<9));NOW.with(|c|c.set(100));
+#[test] fn a_fresh_request_allows_a_startup_f22_residual_after_a_soft_timeout() {
+ let context=Context::new();HIGH.with(|c|c.set(1<<9));NOW.with(|c|c.set(100));
  assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
- NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some("keys_held"));
- NOW.with(|c|c.set(250));assert!(process(&context,400).is_ok());
+ NOW.with(|c|c.set(200));assert!(process(&context,400).is_ok());
 }
-#[test] fn startup_unknown_cannot_get_an_up_anchor_from_soft_revocation() {
- let context=Context::new(false);HIGH.with(|c|c.set(1<<9));NOW.with(|c|c.set(100));
- assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
- NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some("keys_held"));
- NOW.with(|c|c.set(300));assert_eq!(process(&context,400).err(),Some("keys_held"));
+#[test] fn residual_f22_does_not_bypass_a_pending_raw_event() {
+ let context=Context::new();HIGH.with(|c|c.set(1<<9));NOW.with(|c|c.set(100));
+ PENDING_ON_SCAN.with(|c|c.set(true));
+ assert_eq!(process(&context,400).err(),Some(UNAVAILABLE));
+ assert!(process(&context,400).is_ok());
 }
 #[test] fn physical_down_survives_soft_revocation_even_if_async_is_zero() {
- let context=Context::new(true);context.state.borrow_mut().raw(1,Some(9),true);NOW.with(|c|c.set(100));
+ let context=Context::new();context.state.borrow_mut().raw(1,Some(9),true);NOW.with(|c|c.set(100));
  assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
- NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some("keys_held"));
+ NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some(PrepareError::Held(KeyboardBlock::ObservedFunctionKeys(1<<9))));
+}
+#[test] fn session_reset_revokes_prepared_evidence_but_does_not_discard_an_observed_hold() {
+ let context=Context::new();HIGH.with(|c|c.set(1<<9));NOW.with(|c|c.set(100));
+ let prepared=process(&context,400).unwrap();
+ context.state.borrow_mut().raw(1,Some(9),true);
+ context.reset();
+ assert_ne!(context.generation.load(Ordering::Acquire),prepared.generation);
+ assert_eq!(process(&context,400).err(),Some(PrepareError::Held(KeyboardBlock::ObservedFunctionKeys(1<<9))));
+ context.state.borrow_mut().raw(1,Some(9),false);
+ assert!(process(&context,400).is_ok());
 }
 #[test] fn a_hard_read_failure_cannot_be_repaired_by_soft_revocation() {
- let context=Context::new(true);context.fail();NOW.with(|c|c.set(100));
+ let context=Context::new();context.fail();NOW.with(|c|c.set(100));
  assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some(UNAVAILABLE));
- assert_eq!(context.state.borrow_mut().query(false,0,0,300),Decision::Unknown);
+ assert_eq!(context.state.borrow().query(false,0,0),Decision::Unknown);
 }
 #[test] fn a_real_capacity_failure_stays_unknown_after_soft_revocation() {
- let context=Context::new(true);
+ let context=Context::new();
  for device in 1..=33 {context.state.borrow_mut().raw(device,Some(9),true);}
  for device in 1..=32 {context.state.borrow_mut().raw(device,Some(9),false);}
  NOW.with(|c|c.set(100));assert_eq!(process(&context,99).err(),Some(UNAVAILABLE));
  NOW.with(|c|c.set(200));assert_eq!(process(&context,400).err(),Some(UNAVAILABLE));
- assert_eq!(context.state.borrow_mut().query(false,0,0,300),Decision::Unknown);
+ assert_eq!(context.state.borrow().query(false,0,0),Decision::Unknown);
 }
-fn accept_reply(received_id:u64,id:u64,deadline:Instant)->Result<(), &'static str> {
+fn accept_reply(received_id:u64,id:u64,deadline:Instant)->Result<(),PrepareError> {
  // REAL_REPLY_GUARD
  Ok(())
 }
@@ -450,12 +464,10 @@ def main():
         branch_start=native.index("let result = if Instant::now() >= request.deadline")
         branch_end=native.index("let _ = request.reply.send",branch_start)
         branch=native[branch_start:branch_end].strip()
-        revoke="self.state.borrow_mut().revoke();" if "fn revoke(" in Path(policy).read_text(encoding="utf-8") else ""
-        request_tests=REQUEST_TESTS.replace("// REAL_REQUEST_BRANCH",branch).replace("/* REAL_STATE_REVOKE */",revoke)
+        request_tests=REQUEST_TESTS.replace("// REAL_REQUEST_BRANCH",branch).replace("// REAL_RESET",m.function(native,"reset"))
         reply_start=native.index("if received_id != id")
         reply_end=native.index("\n    result",reply_start)
         request_tests=request_tests.replace("// REAL_REPLY_GUARD",native[reply_start:reply_end])
-        request_tests=request_tests.replace("fn ordinary_down()->bool {", "fn ordinary_down()->bool { if AFTER_SCAN_DEADLINE.with(|flag|flag.replace(false)) {NOW.with(|clock|clock.set(200));}")
         text+=request_tests
     label = "legacy" if args.legacy else "current"
     # Expected red assertions must not poison the fixture's serial-test lock

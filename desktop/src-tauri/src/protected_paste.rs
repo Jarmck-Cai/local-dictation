@@ -63,6 +63,14 @@ pub(crate) fn run_with_preflight_and_retention(
     inject: impl FnOnce() -> Result<(), String>,
     is_cancelled: impl Fn() -> bool,
     retention: Retention,
+    clipboard_copied: &mut bool,
 ) -> Result<bool, String> {
-    platform::run_with_preflight_and_retention(text, preflight, inject, is_cancelled, retention)
+    platform::run_with_preflight_and_retention(
+        text,
+        preflight,
+        inject,
+        is_cancelled,
+        retention,
+        clipboard_copied,
+    )
 }

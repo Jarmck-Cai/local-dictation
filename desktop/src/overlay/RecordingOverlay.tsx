@@ -14,6 +14,7 @@ import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import { pasteErrorCode } from "@/lib/dictationState";
 import {
+  CONFIRMED_COPY_TIMEOUT_MS,
   OverlayCopyController,
   type OverlayCopyState,
 } from "./overlayCopyController";
@@ -32,6 +33,7 @@ interface OverlayUpdate {
   capture_generation: number;
   capture_ready: boolean;
   paste_error_code?: string;
+  clipboard_copied?: boolean;
 }
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
@@ -46,6 +48,10 @@ const RecordingOverlay: React.FC = () => {
   const [pasteFailureCode, setPasteFailureCode] =
     useState<ReturnType<typeof pasteErrorCode>>("failed");
   const [copyState, setCopyState] = useState<OverlayCopyState>("idle");
+  const [clipboardCopied, setClipboardCopied] = useState(false);
+  const [countdownGeneration, setCountdownGeneration] = useState<number | null>(
+    null,
+  );
   const [copyController] = useState(
     () =>
       new OverlayCopyController({
@@ -53,6 +59,7 @@ const RecordingOverlay: React.FC = () => {
         dismiss: (failureGeneration) =>
           invoke<void>("dismiss_overlay_error", { failureGeneration }),
         onCopyState: setCopyState,
+        onCountdown: setCountdownGeneration,
       }),
   );
   // `Stream::play()` returning does not mean hardware callbacks are flowing.
@@ -102,6 +109,9 @@ const RecordingOverlay: React.FC = () => {
           // replace a newer error or bring back an already dismissed indicator.
           setState(update.state);
           setFailures(update.failures);
+          setClipboardCopied(
+            update.failures === 1 && update.clipboard_copied === true,
+          );
           setPasteFailureCode(
             pasteErrorCode({
               code:
@@ -238,49 +248,83 @@ const RecordingOverlay: React.FC = () => {
   if (!isVisible) return null;
 
   if (failures !== 0) {
+    const blockedBeforeInput =
+      pasteFailureCode === "keys_held" ||
+      pasteFailureCode === "keyboard_unavailable" ||
+      pasteFailureCode === "clipboard_busy" ||
+      pasteFailureCode === "input_requires_copy" ||
+      pasteFailureCode === "input_target_unavailable";
+    const copiedMessage = blockedBeforeInput
+      ? "blockedAndCopied"
+      : "uncertainAndCopied";
     return (
       <div dir={direction} className={`ov-stage ${position} ov-fade show`}>
-        <div className="scard error" role="alert">
-          {(failures & 1) !== 0 && (
-            <div>
-              <strong>
-                {t(
-                  pasteFailureCode === "failed"
-                    ? "errors.pasteFailedTitle"
-                    : `dictation.autoPaste.${pasteFailureCode}.title`,
-                )}
-              </strong>
-              <p>
-                {t(
-                  pasteFailureCode === "failed"
-                    ? "errors.pasteFailed"
-                    : `dictation.autoPaste.${pasteFailureCode}.description`,
-                )}
-              </p>
-            </div>
-          )}
-          {(failures & 2) !== 0 && <p>{t("dictation.muteFailed")}</p>}
-          {(failures & 4) !== 0 && <p>{t("dictation.meetingCaptureBusy")}</p>}
-          <div className="error-actions">
-            {(failures & 3) !== 0 && (
-              <button
-                disabled={copyState === "copying"}
-                aria-busy={copyState === "copying"}
-                onClick={() => void copyController.copy()}
-              >
-                {t(
-                  copyState === "copied"
-                    ? "dictation.history.copied"
-                    : "dictation.history.copyFinal",
-                )}
-              </button>
+        <div className="scard error">
+          <div className="error-message" role="alert">
+            {(failures & 1) !== 0 && (
+              <div>
+                <strong>
+                  {t(
+                    clipboardCopied
+                      ? `dictation.autoPaste.${copiedMessage}.title`
+                      : pasteFailureCode === "failed"
+                        ? "errors.pasteFailedTitle"
+                        : `dictation.autoPaste.${pasteFailureCode}.title`,
+                  )}
+                </strong>
+                <p className={clipboardCopied ? undefined : "error-detail"}>
+                  {t(
+                    clipboardCopied
+                      ? `dictation.autoPaste.${copiedMessage}.description`
+                      : pasteFailureCode === "failed"
+                        ? "errors.pasteFailed"
+                        : `dictation.autoPaste.${pasteFailureCode}.description`,
+                  )}
+                </p>
+              </div>
             )}
-            <button onClick={() => void copyController.dismiss()}>
-              {t("common.close")}
-            </button>
+            {(failures & 2) !== 0 && <p>{t("dictation.muteFailed")}</p>}
+            {(failures & 4) !== 0 && <p>{t("dictation.meetingCaptureBusy")}</p>}
           </div>
-          {copyState === "failed" && (
-            <p>{t("dictation.history.copyLatestFailed")}</p>
+          <div>
+            <div className="error-actions">
+              {(failures & 3) !== 0 && (
+                <button
+                  type="button"
+                  className="error-copy"
+                  disabled={copyState === "copying"}
+                  aria-busy={copyState === "copying"}
+                  onClick={() => void copyController.copy()}
+                >
+                  {t(
+                    copyState === "copied"
+                      ? "dictation.history.copied"
+                      : "dictation.history.copyFinal",
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void copyController.dismiss()}
+              >
+                {t("common.close")}
+              </button>
+            </div>
+            <div role="status">
+              {copyState === "failed" && (
+                <p className="error-copy-failure">
+                  {t("dictation.history.copyLatestFailed")}
+                </p>
+              )}
+            </div>
+          </div>
+          {countdownGeneration !== null && (
+            <div className="error-countdown" aria-hidden="true">
+              <div
+                key={countdownGeneration}
+                style={{ animationDuration: `${CONFIRMED_COPY_TIMEOUT_MS}ms` }}
+              />
+            </div>
           )}
         </div>
       </div>

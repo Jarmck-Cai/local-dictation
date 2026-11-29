@@ -1,8 +1,8 @@
 //! Narrow, ephemeral F13–F24 state. No text, timestamps of typed keys or I/O.
+use std::fmt;
+
 pub(crate) const FIRST_HIGH: u16 = 0x7c;
 pub(crate) const LAST_HIGH: u16 = 0x87;
-const ALL: u16 = (1 << 12) - 1;
-const STABLE_MS: u64 = 50;
 const MAX_DEVICES: usize = 32;
 
 pub(crate) fn high_index(vk: u16) -> Option<u8> {
@@ -32,76 +32,152 @@ pub(crate) enum Decision {
     Unknown,
 }
 
-#[derive(Clone, Copy)]
-struct Candidate {
-    high: u16,
-    generation: u64,
-    epoch: u64,
-    began_ms: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyboardBlock {
+    AsyncKey(i32),
+    BoundFunctionKeys(u16),
+    ObservedFunctionKeys(u16),
+    SnapshotExpired,
+    ObserverStopped,
+    ObservationChanged { pressed: u16, released: u16 },
+    FunctionKeysChanged { pressed: u16, released: u16 },
+}
+
+pub(crate) fn sampled_hold(ordinary: Option<i32>, bound_high: u16) -> Option<KeyboardBlock> {
+    ordinary
+        .map(KeyboardBlock::AsyncKey)
+        .or((bound_high != 0).then_some(KeyboardBlock::BoundFunctionKeys(bound_high)))
+}
+
+impl fmt::Display for KeyboardBlock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::AsyncKey(key) => {
+                write!(f, "reason=async_key_down key=")?;
+                match key {
+                    0x08 => f.write_str("Backspace")?,
+                    0x09 => f.write_str("Tab")?,
+                    0x0d => f.write_str("Enter")?,
+                    0x10 => f.write_str("Shift")?,
+                    0x11 => f.write_str("Ctrl")?,
+                    0x12 => f.write_str("Alt")?,
+                    0x1b => f.write_str("Esc")?,
+                    0x20 => f.write_str("Space")?,
+                    0x21 => f.write_str("PageUp")?,
+                    0x22 => f.write_str("PageDown")?,
+                    0x23 => f.write_str("End")?,
+                    0x24 => f.write_str("Home")?,
+                    0x25 => f.write_str("LeftArrow")?,
+                    0x26 => f.write_str("UpArrow")?,
+                    0x27 => f.write_str("RightArrow")?,
+                    0x28 => f.write_str("DownArrow")?,
+                    0x2d => f.write_str("Insert")?,
+                    0x2e => f.write_str("Delete")?,
+                    0x30..=0x39 | 0x41..=0x5a => write!(f, "{}", char::from(key as u8))?,
+                    0x5b => f.write_str("LeftWin")?,
+                    0x5c => f.write_str("RightWin")?,
+                    0x60..=0x69 => write!(f, "Numpad{}", key - 0x60)?,
+                    0x70..=0x87 => write!(f, "F{}", key - 0x70 + 1)?,
+                    0xa0 => f.write_str("LeftShift")?,
+                    0xa1 => f.write_str("RightShift")?,
+                    0xa2 => f.write_str("LeftCtrl")?,
+                    0xa3 => f.write_str("RightCtrl")?,
+                    0xa4 => f.write_str("LeftAlt")?,
+                    0xa5 => f.write_str("RightAlt")?,
+                    _ => f.write_str("Other")?,
+                }
+                write!(f, " vk=0x{key:02X}")
+            }
+            Self::BoundFunctionKeys(mask) => {
+                write!(
+                    f,
+                    "reason=bound_function_key_down keys={}",
+                    FunctionKeys(mask)
+                )
+            }
+            Self::ObservedFunctionKeys(mask) => {
+                write!(
+                    f,
+                    "reason=raw_function_key_down keys={}",
+                    FunctionKeys(mask)
+                )
+            }
+            Self::SnapshotExpired => f.write_str("reason=snapshot_expired"),
+            Self::ObserverStopped => f.write_str("reason=observer_stopped"),
+            Self::ObservationChanged { pressed, released } => write!(
+                f,
+                "reason=keyboard_observation_changed pressed={} released={}",
+                FunctionKeys(pressed),
+                FunctionKeys(released)
+            ),
+            Self::FunctionKeysChanged { pressed, released } => write!(
+                f,
+                "reason=function_key_state_changed pressed={} released={}",
+                FunctionKeys(pressed),
+                FunctionKeys(released)
+            ),
+        }
+    }
+}
+
+struct FunctionKeys(u16);
+
+impl fmt::Display for FunctionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 == 0 {
+            return f.write_str("none");
+        }
+        for (index, offset) in (0..12)
+            .filter(|offset| self.0 & (1 << offset) != 0)
+            .enumerate()
+        {
+            if index != 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "F{}", 13 + offset)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrepareError {
+    Held(KeyboardBlock),
+    Unavailable,
+}
+
+impl PrepareError {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Held(_) => "keys_held",
+            Self::Unavailable => "keyboard_unavailable",
+        }
+    }
 }
 
 pub(crate) struct State {
     devices: Vec<(usize, u16)>,
-    known_up: u16,
-    generation: u64,
-    epoch: u64,
     available: bool,
-    candidate: Option<Candidate>,
 }
 
 impl State {
     pub(crate) fn new() -> Self {
         Self {
             devices: Vec::new(),
-            known_up: 0,
-            generation: 0,
-            epoch: 0,
             available: true,
-            candidate: None,
         }
-    }
-    pub(crate) fn available(&self) -> bool {
-        self.available
-    }
-    /// Revoke one synchronization attempt without losing observed physical
-    /// holds or a prior up anchor. A scheduling delay is not lost raw data.
-    pub(crate) fn revoke(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.candidate = None;
-    }
-    fn physical_down(&self) -> u16 {
-        self.devices.iter().fold(0, |mask, (_, held)| mask | held)
-    }
-    pub(crate) fn baseline(&mut self, high: u16) {
-        // A high state at startup/reset can never establish a released key.
-        if self.available {
-            self.known_up |= !high & ALL & !self.physical_down();
-        }
-    }
-    pub(crate) fn reset(&mut self) {
-        self.devices.clear();
-        self.invalidate();
-    }
-    fn invalidate(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.known_up = 0;
-        self.candidate = None;
     }
     pub(crate) fn fail(&mut self) {
         self.available = false;
-        self.invalidate();
     }
     pub(crate) fn remove_device(&mut self, device: usize) {
         self.devices.retain(|(id, _)| *id != device);
-        self.invalidate();
     }
-    pub(crate) fn device_changed(&mut self) {
-        self.invalidate();
+    pub(crate) fn observed_function_keys(&self) -> u16 {
+        self.devices.iter().fold(0, |mask, (_, held)| mask | held)
     }
-    /// Ordinary raw events invalidate a candidate without retaining their VK.
+    /// Keep only observed extended-key holds, tracked per device.
     pub(crate) fn raw(&mut self, device: usize, high_key: Option<u8>, down: bool) {
-        self.generation = self.generation.wrapping_add(1);
-        self.candidate = None;
         let Some(key @ 0..=11) = high_key else { return };
         if device == 0 {
             self.fail();
@@ -121,47 +197,17 @@ impl State {
                 *held &= !bit;
             }
             self.devices.retain(|(_, held)| *held != 0);
-            // A break on one device says nothing about another device held
-            // before startup/reset. Only an async-up baseline anchors trust.
         }
     }
     /// Called only after an explicit raw/device message drain barrier.
-    pub(crate) fn query(&mut self, ordinary: bool, high: u16, bound: u16, now_ms: u64) -> Decision {
-        if ordinary || self.physical_down() != 0 || high & bound != 0 {
-            self.candidate = None;
-            return Decision::Held;
-        }
+    pub(crate) fn query(&self, ordinary: bool, high: u16, bound: u16) -> Decision {
         if !self.available {
-            self.candidate = None;
-            return Decision::Unknown;
+            Decision::Unknown
+        } else if ordinary || !self.devices.is_empty() || high & bound != 0 {
+            Decision::Held
+        } else {
+            // An unbound F13–F24 async bit alone does not modify the paste chord.
+            Decision::Ready
         }
-        if high == 0 {
-            self.candidate = None;
-            self.baseline(0);
-            return Decision::Ready;
-        }
-        if !self.available || high & !self.known_up != 0 {
-            self.candidate = None;
-            return Decision::Unknown;
-        }
-        if let Some(candidate) = self.candidate {
-            if candidate.high == high
-                && candidate.generation == self.generation
-                && candidate.epoch == self.epoch
-            {
-                return if now_ms.saturating_sub(candidate.began_ms) >= STABLE_MS {
-                    Decision::Ready
-                } else {
-                    Decision::Held
-                };
-            }
-        }
-        self.candidate = Some(Candidate {
-            high,
-            generation: self.generation,
-            epoch: self.epoch,
-            began_ms: now_ms,
-        });
-        Decision::Held
     }
 }

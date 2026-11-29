@@ -149,11 +149,11 @@ pub(super) fn automatic_probe(
         if text.chars().any(|c| c.is_control()) {
             return Err("probe_control_character".into());
         }
-        let prepared = keyboard_state_windows::prepare(0)?;
+        let prepared = keyboard_state_windows::prepare(0).map_err(|error| error.code())?;
         if !target.current() {
             return Err(policy::CANCELLED.into());
         }
-        if keyboard_state_windows::fast_check(&prepared, 0)? {
+        if keyboard_state_windows::fast_check(&prepared, 0)?.is_some() {
             return Err("keys_held".into());
         }
         if !target.current() {
@@ -230,7 +230,8 @@ pub(super) fn automatic_probe(
             }
             // This probe registers no shortcut bindings. Physical-key and
             // unknown-baseline protections remain the actual production policy.
-            *prepared.borrow_mut() = Some(keyboard_state_windows::prepare(0)?);
+            *prepared.borrow_mut() =
+                Some(keyboard_state_windows::prepare(0).map_err(|error| error.code())?);
             Ok(())
         },
         || {
@@ -245,7 +246,7 @@ pub(super) fn automatic_probe(
                     raw_codes,
                 },
                 keyboard::Chord::CtrlV,
-                || keyboard_state_windows::fast_check(prepared, 0),
+                || keyboard_state_windows::fast_check(prepared, 0).map(|reason| reason.is_some()),
                 &cancelled,
                 || thread::sleep(Duration::from_millis(100)),
             )

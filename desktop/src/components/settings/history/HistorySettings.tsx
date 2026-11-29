@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, Copy, Trash2 } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { Check, ChevronDown, Copy, Search, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import type { HistoryEntry } from "@/bindings";
@@ -23,21 +29,86 @@ import { CorrectionSample } from "./CorrectionSample";
 import { UsageOverview } from "../UsageOverview";
 import "./historyWorkspace.css";
 
-export const HistorySettings = () => {
+const HISTORY_BATCH = 15;
+
+export const HistorySettings = ({
+  active,
+  onOpenUsage,
+}: {
+  active: boolean;
+  onOpenUsage: () => void;
+}) => {
   const { t, i18n } = useTranslation();
   const {
     history,
     timing: { metrics },
   } = useDictationData();
   const [allHistory, setAllHistory] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(HISTORY_BATCH);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
   const search = useHistorySearch(allHistory);
   const { state, expandedId } = search;
   const entries = allHistory
     ? search.entries
-    : recentHistoryEntries(history.entries);
+    : recentHistoryEntries(history.entries, visibleLimit);
   const loading = allHistory ? search.loading : history.loading;
   const failed = allHistory ? search.failed : history.failed;
   const retry = allHistory ? search.retry : history.retry;
+  const { hasMore, loadMore, loadingMore, moreFailed } = history;
+  const hasCachedRows = visibleLimit < history.entries.length;
+  const canLoadMore = !allHistory && (hasCachedRows || hasMore);
+
+  const revealMore = useCallback(() => {
+    if (hasCachedRows) setVisibleLimit((limit) => limit + HISTORY_BATCH);
+    else if (!loadingMore) {
+      setVisibleLimit(history.entries.length + HISTORY_BATCH);
+      void loadMore();
+    }
+  }, [hasCachedRows, history.entries.length, loadMore, loadingMore]);
+
+  useEffect(() => {
+    const root = scrollRef.current;
+    const sentinel = moreRef.current;
+    if (
+      !active ||
+      !root ||
+      !sentinel ||
+      !canLoadMore ||
+      loading ||
+      failed ||
+      (!hasCachedRows && (loadingMore || moreFailed)) ||
+      typeof IntersectionObserver === "undefined"
+    )
+      return;
+    const observer = new IntersectionObserver(
+      (items) => {
+        if (items.some((item) => item.isIntersecting)) revealMore();
+      },
+      { root, rootMargin: "0px 0px 48px 0px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    active,
+    canLoadMore,
+    failed,
+    hasCachedRows,
+    loading,
+    loadingMore,
+    moreFailed,
+    revealMore,
+    visibleLimit,
+  ]);
+
+  useLayoutEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [allHistory, search.query, search.page]);
+
+  const showRecent = () => {
+    setAllHistory(false);
+    void state.setInput("");
+  };
 
   const today = new Date();
   const yesterday = new Date(today);
@@ -60,25 +131,34 @@ export const HistorySettings = () => {
   }
 
   return (
-    <div className="qs-page space-y-6">
-      <UsageOverview />
-      <section aria-label={t("dictation.history.title")}>
+    <div className="qs-page qs-history-workspace">
+      <div className="qs-history-controls">
         <div className="qs-history-toolbar">
-          <div>
-            <h1>
-              {t(
-                allHistory
-                  ? "dictation.historyWorkspace.title"
-                  : "dictation.historyWorkspace.recent",
-              )}
-            </h1>
-            <p className="qs-history-caption">
-              {t(
-                allHistory
-                  ? "dictation.historyWorkspace.pageHint"
-                  : "dictation.historyWorkspace.recentHint",
-              )}
-            </p>
+          <div className="qs-history-search">
+            <label htmlFor="history-search" className="sr-only">
+              {t("dictation.historyWorkspace.searchLabel")}
+            </label>
+            <Search size={16} aria-hidden="true" />
+            <input
+              id="history-search"
+              type="search"
+              value={search.input}
+              aria-describedby="history-search-help"
+              aria-invalid={search.invalidQuery}
+              placeholder={t("dictation.historyWorkspace.searchPlaceholder")}
+              onChange={(event) => {
+                const input = event.currentTarget.value;
+                if (!state.snapshot.composing && input.trim())
+                  setAllHistory(true);
+                void state.setInput(input);
+              }}
+              onCompositionStart={() => state.compositionStart()}
+              onCompositionEnd={(event) => {
+                const input = event.currentTarget.value;
+                if (input.trim()) setAllHistory(true);
+                void state.compositionEnd(input);
+              }}
+            />
           </div>
           <div className="flex flex-wrap gap-2">
             {allHistory && (
@@ -94,7 +174,7 @@ export const HistorySettings = () => {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setAllHistory((value) => !value)}
+              onClick={allHistory ? showRecent : () => setAllHistory(true)}
             >
               {t(
                 allHistory
@@ -104,45 +184,32 @@ export const HistorySettings = () => {
             </Button>
           </div>
         </div>
-        {allHistory && (
-          <div className="qs-history-search">
-            <label htmlFor="history-search">
-              {t("dictation.historyWorkspace.searchLabel")}
-            </label>
-            <input
-              id="history-search"
-              type="search"
-              value={search.input}
-              aria-describedby="history-search-help"
-              aria-invalid={search.invalidQuery}
-              placeholder={t("dictation.historyWorkspace.searchPlaceholder")}
-              onChange={(event) => void state.setInput(event.target.value)}
-              onCompositionStart={() => state.compositionStart()}
-              onCompositionEnd={(event) =>
-                void state.compositionEnd(event.currentTarget.value)
-              }
-            />
-            <p
-              id="history-search-help"
-              className={
-                search.invalidQuery
-                  ? "text-xs text-error"
-                  : "qs-history-caption"
-              }
-              role={search.invalidQuery ? "alert" : undefined}
-            >
-              {t(
-                search.invalidQuery
-                  ? "dictation.historyWorkspace.queryTooLong"
-                  : "dictation.historyWorkspace.searchHelp",
-              )}
-            </p>
-            {search.refreshAvailable && (
-              <p role="status" className="text-xs text-text/65">
-                {t("dictation.historyWorkspace.newRecords")}
-              </p>
-            )}
-          </div>
+        <p
+          id="history-search-help"
+          className={
+            search.invalidQuery ? "mb-3 text-xs text-error" : "sr-only"
+          }
+          role={search.invalidQuery ? "alert" : undefined}
+        >
+          {t(
+            search.invalidQuery
+              ? "dictation.historyWorkspace.queryTooLong"
+              : "dictation.historyWorkspace.searchHelp",
+          )}
+        </p>
+      </div>
+      <UsageOverview compact onOpenUsage={onOpenUsage} />
+      <div
+        ref={scrollRef}
+        className="qs-history-scroll"
+        role="region"
+        tabIndex={0}
+        aria-label={t("dictation.history.title")}
+      >
+        {allHistory && search.refreshAvailable && (
+          <p role="status" className="qs-history-caption mb-3">
+            {t("dictation.historyWorkspace.newRecords")}
+          </p>
         )}
         {loading && !entries.length && (
           <p role="status" className="qs-empty">
@@ -184,6 +251,7 @@ export const HistorySettings = () => {
                 key={entry.id}
                 entry={entry}
                 timing={metrics.find((row) => row.history_id === entry.id)}
+                latest={!allHistory && entries[0]?.id === entry.id}
                 expanded={expandedId === entry.id}
                 onToggle={() => state.toggleExpanded(entry.id)}
                 draft={search.drafts.get(entry.id)}
@@ -206,6 +274,21 @@ export const HistorySettings = () => {
             ))}
           </section>
         ))}
+        {canLoadMore && entries.length > 0 && !failed && (
+          <div ref={moreRef} className="qs-history-more">
+            {!hasCachedRows && loadingMore ? (
+              <span role="status">{t("settings.history.loading")}</span>
+            ) : (
+              <Button size="sm" variant="ghost" onClick={revealMore}>
+                {t(
+                  !hasCachedRows && moreFailed
+                    ? "dictation.retry"
+                    : "dictation.history.loadOlder",
+                )}
+              </Button>
+            )}
+          </div>
+        )}
         {allHistory && (
           <nav
             className="qs-history-pagination"
@@ -243,10 +326,10 @@ export const HistorySettings = () => {
             </Button>
           </nav>
         )}
-      </section>
-      <p className="text-xs text-text/45 leading-relaxed">
-        {t("dictation.retention")}
-      </p>
+        <p className="qs-history-retention text-xs text-muted leading-relaxed">
+          {t("dictation.retention")}
+        </p>
+      </div>
     </div>
   );
 };
@@ -255,6 +338,7 @@ const HistoryEntryCard = ({
   entry,
   onDelete,
   timing,
+  latest,
   expanded,
   onToggle,
   draft,
@@ -267,6 +351,7 @@ const HistoryEntryCard = ({
   entry: HistoryEntry;
   onDelete: () => Promise<void>;
   timing?: DictationTiming;
+  latest: boolean;
   expanded: boolean;
   onToggle: () => void;
   draft: CorrectionDraft | undefined;
@@ -281,7 +366,22 @@ const HistoryEntryCard = ({
   const [deleting, setDeleting] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout>>();
   const finalText = historyFinalText(entry);
+  const hasDifferentRaw = entry.transcription_text !== finalText;
+  const displayText = finalText || t("settings.history.transcriptionFailed");
   const detailsId = `history-details-${entry.id}`;
+  const date = new Date(entry.timestamp * 1000);
+  const time = (
+    <time
+      className="qs-record-time"
+      title={formatDateTime(String(entry.timestamp), i18n.language)}
+      dateTime={date.toISOString()}
+    >
+      {date.toLocaleTimeString(i18n.language, {
+        hour: "2-digit",
+        minute: "2-digit",
+      })}
+    </time>
+  );
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
   const copy = async (kind: "final" | "raw") => {
@@ -309,31 +409,27 @@ const HistoryEntryCard = ({
   };
 
   return (
-    <article className={`qs-record ${expanded ? "qs-record-expanded" : ""}`}>
+    <article
+      className={`qs-record ${expanded ? "qs-record-expanded" : ""}`}
+      data-latest={latest}
+    >
       <div className="qs-record-row">
+        {expanded && time}
+        {expanded && <p className="qs-record-full">{displayText}</p>}
         <button
           type="button"
           className="qs-record-toggle"
           aria-expanded={expanded}
           aria-controls={detailsId}
+          aria-label={expanded ? t("dictation.history.collapse") : undefined}
           onClick={onToggle}
         >
-          <time
-            title={formatDateTime(String(entry.timestamp), i18n.language)}
-            dateTime={new Date(entry.timestamp * 1000).toISOString()}
-          >
-            {new Date(entry.timestamp * 1000).toLocaleTimeString(
-              i18n.language,
-              { hour: "2-digit", minute: "2-digit" },
-            )}
-          </time>
-          <span
-            className={`qs-record-preview ${expanded ? "qs-record-collapse" : ""}`}
-          >
-            {expanded
-              ? t("dictation.history.collapse")
-              : finalText || t("settings.history.transcriptionFailed")}
-          </span>
+          {!expanded && (
+            <>
+              {time}
+              <span className="qs-record-preview">{displayText}</span>
+            </>
+          )}
           <ChevronDown
             size={15}
             className="qs-record-chevron"
@@ -344,6 +440,16 @@ const HistoryEntryCard = ({
           variant="ghost"
           size="sm"
           className="qs-copy"
+          aria-label={t(
+            copied === "final"
+              ? "dictation.history.copied"
+              : "dictation.history.copy",
+          )}
+          title={t(
+            copied === "final"
+              ? "dictation.history.copied"
+              : "dictation.history.copy",
+          )}
           onClick={() => copy("final")}
           disabled={deleting || !finalText.trim()}
         >
@@ -352,11 +458,6 @@ const HistoryEntryCard = ({
           ) : (
             <Copy size={13} aria-hidden="true" />
           )}
-          {t(
-            copied === "final"
-              ? "dictation.history.copied"
-              : "dictation.history.copy",
-          )}
         </Button>
       </div>
       <div
@@ -364,35 +465,34 @@ const HistoryEntryCard = ({
         hidden={!expanded}
         className="qs-record-details space-y-4"
       >
-        <p className="select-text cursor-text whitespace-pre-wrap break-words text-sm leading-relaxed">
-          {finalText || t("settings.history.transcriptionFailed")}
-        </p>
         {entry.post_process_requested && !entry.post_processed_text && (
           <p className="text-xs text-text/55">
             {t("dictation.history.originalUsed")}
           </p>
         )}
-        <details className="qs-detail-section">
-          <summary>{t("dictation.history.raw")}</summary>
-          <div className="pt-3 space-y-3">
-            <p className="select-text cursor-text whitespace-pre-wrap break-words text-sm text-text/70">
-              {entry.transcription_text ||
-                t("settings.history.transcriptionFailed")}
-            </p>
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={deleting || !entry.transcription_text.trim()}
-              onClick={() => copy("raw")}
-            >
-              {t(
-                copied === "raw"
-                  ? "dictation.history.copied"
-                  : "dictation.history.copyRaw",
-              )}
-            </Button>
-          </div>
-        </details>
+        {hasDifferentRaw && (
+          <details className="qs-detail-section">
+            <summary>{t("dictation.history.raw")}</summary>
+            <div className="pt-3 space-y-3">
+              <p className="select-text cursor-text whitespace-pre-wrap break-words text-sm text-text/70">
+                {entry.transcription_text ||
+                  t("settings.history.transcriptionFailed")}
+              </p>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={deleting || !entry.transcription_text.trim()}
+                onClick={() => copy("raw")}
+              >
+                {t(
+                  copied === "raw"
+                    ? "dictation.history.copied"
+                    : "dictation.history.copyRaw",
+                )}
+              </Button>
+            </div>
+          </details>
+        )}
         {timing && (
           <details className="qs-detail-section">
             <summary>{t("dictation.history.timing")}</summary>

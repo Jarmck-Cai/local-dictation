@@ -742,6 +742,8 @@
     "productName": "轻述",
     "preview": "Windows 内测版",
     "navigation": "主导航",
+    "collapseSidebar": "收起侧栏",
+    "expandSidebar": "展开侧栏",
     "tagline": "本地识别 · 按住说话 · 松开输入",
     "sidebarNote": "录音留在本机\n文字由你决定是否发送",
     "retry": "重试",
@@ -795,30 +797,22 @@
       "title": "文字整理",
       "description": "保守修正标点和明显错误，保留中英文、数字、否定关系、路径及参数。",
       "mode": "文字整理方式",
+      "options": "整理选项",
       "modes": {
-        "claude": "Claude",
-        "local": "本机模型",
-        "off": "关闭整理"
+        "local": "本机整理",
+        "off": "关闭整理",
+        "cloud": "云端整理"
       },
       "hints": {
-        "claude": "使用 Claude Haiku 5.5，发送转写文字和相关词库提示，录音不上传。",
         "local": "连接本机兼容服务，失败时保留原文，不转用云端。",
-        "off": "直接使用本地识别的原始转写。"
+        "off": "直接使用语音识别结果。",
+        "cloud": "通过已配置的网关整理最终转录。网关不可用时保留识别结果。"
       },
-      "fallback": "整理超时或失败时，使用应用了已确认词库的完整本地转录。",
+      "fallback": "整理超时或失败时，使用应用了已确认词库的转录结果。",
       "saved": "整理设置已保存",
       "saveFailed": "设置未保存，请检查本机地址与模型名称后重试。",
       "loadFailed": "无法读取整理设置。",
       "save": "保存设置",
-      "keyLabel": "Claude API 密钥",
-      "keyPlaceholder": "输入新密钥（保存后不回显）",
-      "keyConfigured": "Claude 密钥已配置（不回显）",
-      "keyMissing": "尚未配置 Claude 密钥；未配置时使用原始转写。",
-      "saveKey": "保存密钥",
-      "removeKey": "移除密钥",
-      "keySaved": "密钥已保存至 Windows 本机安全存储",
-      "keyRemoved": "Claude 密钥已移除",
-      "keyFailed": "密钥操作未完成，请重试。",
       "localAddress": "本机整理地址",
       "localAddressPlaceholder": "http://127.0.0.1:11434/v1",
       "localModel": "模型名称",
@@ -853,6 +847,7 @@
       "copy": "复制",
       "collapse": "收起记录",
       "today": "今天",
+      "loadOlder": "显示更早的记录",
       "yesterday": "昨天",
       "recordCount": "{{count}} 条",
       "loadMore": "加载更多记录",
@@ -968,7 +963,15 @@
         "unicode_input_submitted": "系统已接受输入，远端落字未确认",
         "unicode_input_submitted_copy_failed": "系统已接受输入，但复制未完成；请检查远端输入框",
         "paste_unconfirmed": "文字是否完整到达尚未确认，请检查输入框",
-        "paste_skipped": "已跳过自动输入，可从历史复制"
+        "paste_skipped": "已跳过自动输入，可从历史复制",
+        "gateway_timeout": "云端网关超时，已按需懒加载本地模型完成兜底",
+        "gateway_unreachable": "云端网关未连通，已按需懒加载本地模型完成兜底",
+        "gateway_unauthorized": "网关设备令牌未通过校验，已回退本地识别",
+        "gateway_upstream_error": "网关上游暂不可用，已回退本地模型完成兜底",
+        "gateway_http_error": "云端网关返回异常，已回退本地识别",
+        "cleanup_not_configured": "网关未配置整理密钥，保留一级识别原文",
+        "gateway_cleanup_unavailable": "云端整理未就绪，使用识别结果",
+        "gateway_cleanup_rejected": "云端整理未通过检查，使用识别结果"
       },
       "cleanupFallback": "整理回退：{{reason}}",
       "cleanupFallbackUnknown": "整理未完成，保留本地转录",
@@ -1050,6 +1053,9 @@
     "preferencesTitle": "输入与界面",
     "usage": {
       "title": "最近使用概览",
+      "open": "查看统计",
+      "dailyTitle": "每日转录",
+      "dailyScope": "今天及前六个自然日",
       "period": "最近 7 天",
       "scope": "保留记录 · 最多 300 条",
       "transcriptions": "转录次数",
@@ -1069,19 +1075,85 @@
     "footer": {
       "separator": "·",
       "mode": "{{mode}} {{strength}}",
+      "cloudGatewayMode": "云端网关优先 · 离线本地兜底",
+      "cloudRecognition": "云端识别",
+      "localRecognition": "本机识别",
       "modeUnavailable": "整理状态暂不可用",
-      "cloudPaused": "Claude 整理已暂停",
+      "cloudPaused": "云端整理已暂停",
       "shortcut": "按住 {{shortcut}} 说话",
+      "shortcutWithKey": "按住 <keycap>{{shortcut}}</keycap> 说话",
       "dataHelp": "查看当前模式的数据处理说明",
       "dataTitle": "当前模式如何处理数据",
       "audioLocal": "音频在本机识别，不上传。",
+      "audioCloudGateway": "云端识别时，网关通过加密连接转发录音，不在网关保存音频。识别失败时可回退本机。",
       "dataModes": {
-        "claude": "启用 Claude 整理时，会发送转写文字和相关词库提示。",
         "local": "转写文字交给设置中的本机兼容服务整理，失败时不转用云端。",
-        "off": "关闭整理，直接使用本地识别结果和已确认词库。"
+        "off": "关闭整理，直接使用识别结果和已确认词库。",
+        "cloud": "开启云端整理时，最终转录和必要词库提示会交给网关。"
       }
     },
+    "cloudGateway": {
+      "title": "云端连接",
+      "description": "选择云端识别时，听写音频会发送到网关和识别服务。连接支持实时识别的网关时，可以边说边转录。",
+      "loadFailed": "无法读取云端网关设置。",
+      "modeLabel": "识别模式",
+      "modes": {
+        "cloud_first": "云端优先",
+        "local_only": "本机识别"
+      },
+      "banners": {
+        "cloudActive": "当前使用云端识别，失败时切换到本机。",
+        "cloudUnconfiguredLocal": "配置云端连接后可用。当前使用本机识别。",
+        "localOnly": "当前使用本机识别。"
+      },
+      "connectionConfigured": "网关已配置",
+      "connectionUnconfigured": "网关尚未配置",
+      "saveRecognitionMode": "保存识别模式",
+      "urlLabel": "网关地址",
+      "urlPlaceholder": "https://dictation.astrmind.com",
+      "tokenLabel": "设备访问令牌",
+      "tokenPlaceholder": "输入本设备专属令牌（经 Windows DPAPI 加密存储，保存后不回显）",
+      "tokenConfigured": "设备访问令牌已保存至 Windows DPAPI 安全存储（不回显）",
+      "tokenMissing": "尚未配置设备访问令牌",
+      "saveToken": "保存令牌",
+      "removeToken": "移除令牌",
+      "tokenSaved": "设备令牌已加密保存",
+      "tokenRemoved": "设备令牌已移除",
+      "autoSync": "自动跨设备同步技术词表",
+      "autoSyncHint": "将已确认纠错词条、手动词及点赞/高频英文技术词自动同步至网关 SQLite 词库。",
+      "testConnection": "测试连接",
+      "testing": "正在连接…",
+      "testSuccess": "网关连接正常（{{ms}} ms）",
+      "testStatusAuthenticated": "已通过鉴权 · 设备标识「{{device}}」· {{ms}} ms",
+      "testStatusUnauthorized": "网关可达（{{ms}} ms），但设备访问令牌未通过鉴权",
+      "testStatusUpstream": "语音识别：{{asr}} · 文本排版：{{cleanup}} · 云端词条：{{vocab}} 条（版本 {{rev}}）",
+      "notReady": "未就绪",
+      "syncSummary": "已同步生效词条：{{count}} 条 · 版本 {{revision}}",
+      "syncNow": "同步词表",
+      "syncSuccess": "词表同步完成（共 {{active}} 条生效词条，版本 {{revision}}）",
+      "save": "保存网关设置",
+      "saved": "云端网关设置已保存",
+      "errors": {
+        "invalid_gateway_url": "请输入合法的 http:// 或 https:// 网关地址，且不要包含账号密码或查询参数。",
+        "invalid_gateway_token": "设备令牌需至少 12 位可打印 ASCII 字符，且不能包含空格。",
+        "missing_gateway_url": "请先填写网关地址。",
+        "missing_gateway_token": "请先保存设备访问令牌。",
+        "gateway_unauthorized": "设备访问令牌被网关拒绝（401）。",
+        "gateway_timeout": "连接云端网关超时。",
+        "gateway_unreachable": "无法连接到该网关地址。",
+        "generic": "网关操作未完成，请检查地址与网络后重试。"
+      },
+      "available": "就绪"
+    },
     "autoPaste": {
+      "blockedAndCopied": {
+        "title": "本次未自动输入",
+        "description": "结果已复制到剪贴板。"
+      },
+      "uncertainAndCopied": {
+        "title": "尚未确认输入结果",
+        "description": "结果已复制到剪贴板。请先检查输入框，避免重复粘贴。"
+      },
       "clipboard_busy": {
         "title": "剪贴板正被其他程序占用",
         "description": "其他程序持续占用系统剪贴板，本次尚未输入。可稍后将光标放在目标输入框使用补贴快捷键继续，或手动复制结果。"

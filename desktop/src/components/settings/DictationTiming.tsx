@@ -51,9 +51,12 @@ export const DictationTimingDetails = ({
       </dl>
       <p>
         {t("dictation.timing.result", {
-          mode: t(`dictation.cleanup.modes.${timing.mode}`, {
-            defaultValue: timing.mode,
-          }),
+          mode: t(
+            `dictation.cleanup.modes.${timing.mode === "claude" ? "cloud" : timing.mode}`,
+            {
+              defaultValue: timing.mode,
+            },
+          ),
           outcome: t(`dictation.timing.outcomes.${timing.outcome}`, {
             defaultValue: t("dictation.timing.outcomes.unknown"),
           }),

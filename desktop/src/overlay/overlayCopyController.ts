@@ -1,15 +1,18 @@
 export type OverlayCopyState = "idle" | "copying" | "copied" | "failed";
+export const CONFIRMED_COPY_TIMEOUT_MS = 5000;
 
 export interface OverlayCopyNotice {
   failures: number;
   failure_generation: number;
   capture_generation: number;
+  clipboard_copied?: boolean;
 }
 
 interface OverlayCopyDependencies {
   copy: () => Promise<void>;
   dismiss: (failureGeneration: number) => Promise<void>;
   onCopyState: (state: OverlayCopyState) => void;
+  onCountdown: (failureGeneration: number | null) => void;
   schedule?: (callback: () => void, delay: number) => () => void;
 }
 
@@ -37,13 +40,18 @@ export class OverlayCopyController {
     if (
       this.notice?.failure_generation === notice.failure_generation &&
       this.notice.capture_generation === notice.capture_generation &&
-      this.notice.failures === notice.failures
+      this.notice.failures === notice.failures &&
+      this.notice.clipboard_copied === notice.clipboard_copied
     ) {
       return;
     }
     this.invalidate();
     this.notice = { ...notice };
     this.setState("idle");
+    if (notice.failures === 1 && notice.clipboard_copied === true) {
+      this.dependencies.onCountdown(notice.failure_generation);
+      this.scheduleClose(CONFIRMED_COPY_TIMEOUT_MS);
+    }
   }
 
   hide() {
@@ -56,6 +64,14 @@ export class OverlayCopyController {
     this.revision += 1;
     this.cancelAutoClose?.();
     this.cancelAutoClose = undefined;
+    this.dependencies.onCountdown(null);
+  }
+
+  private scheduleClose(delay: number) {
+    const revision = this.revision;
+    this.cancelAutoClose = this.schedule(() => {
+      if (this.revision === revision) void this.dismiss();
+    }, delay);
   }
 
   private setState(state: OverlayCopyState) {
@@ -77,11 +93,7 @@ export class OverlayCopyController {
     }
     if (this.revision !== revision) return;
     this.setState("copied");
-    // Start the feedback interval only after the copy actually succeeded. The
-    // revision check also rejects a timer already queued before cancellation.
-    this.cancelAutoClose = this.schedule(() => {
-      if (this.revision === revision) void this.dismiss();
-    }, 1500);
+    this.scheduleClose(1500);
   }
 
   async dismiss() {

@@ -8,6 +8,7 @@ mod catalog;
 mod chinese_script;
 pub mod cli;
 mod clipboard;
+mod cloud_gateway;
 mod commands;
 mod desktop_resources;
 mod dictation_cleanup;
@@ -235,6 +236,14 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.listen("history-update-payload", move |_| {
         vocabulary::schedule_collected_terms_refresh(&collected_app);
     });
+    let sync_vocab_app = app_handle.clone();
+    app_handle.listen("vocabulary-updated", move |_| {
+        cloud_gateway::schedule_auto_vocabulary_sync(&sync_vocab_app);
+    });
+    let sync_collected_app = app_handle.clone();
+    app_handle.listen("collected-terms-updated", move |_| {
+        cloud_gateway::schedule_auto_vocabulary_sync(&sync_collected_app);
+    });
     vocabulary::schedule_collected_terms_refresh(app_handle);
     dictation_metrics::prune(app_handle);
     let cleanup_history = history_manager.clone();
@@ -254,7 +263,16 @@ fn initialize_core_logic(app_handle: &AppHandle) {
         vocabulary::schedule_collected_terms_refresh(&cleanup_app);
     });
     app_handle.manage(tray::TrayState::new());
-    transcription_manager.initiate_model_load();
+    if cloud_gateway::should_defer_startup_model_load(app_handle) {
+        log::info!(
+            "Cloud-first gateway configured; skipping startup local SenseVoice preload (0 MB resident)"
+        );
+    } else {
+        transcription_manager.initiate_model_load();
+    }
+    if cloud_gateway::should_auto_sync_on_startup(app_handle) {
+        cloud_gateway::schedule_auto_vocabulary_sync(app_handle);
+    }
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
@@ -695,11 +713,15 @@ pub fn run(cli_args: CliArgs) {
             meetings::commands::meeting_export,
             dictation_cleanup::get_dictation_config,
             dictation_cleanup::save_dictation_config,
-            dictation_cleanup::set_claude_api_key,
-            dictation_cleanup::clear_claude_api_key,
             dictation_cleanup::get_dictation_cloud_status,
             dictation_cleanup::set_dictation_cloud_paused,
             dictation_cleanup::toggle_dictation_cloud,
+            cloud_gateway::get_cloud_gateway_config,
+            cloud_gateway::save_cloud_gateway_config,
+            cloud_gateway::set_cloud_gateway_token,
+            cloud_gateway::clear_cloud_gateway_token,
+            cloud_gateway::test_cloud_gateway_connection,
+            cloud_gateway::sync_cloud_gateway_vocabulary,
             dictation_metrics::get_dictation_metrics,
             vocabulary::get_vocabulary,
             vocabulary::get_collected_terms,
@@ -852,7 +874,7 @@ pub fn run(cli_args: CliArgs) {
 
     // The headless path must run as its own instance (see the single-instance
     // note below), not forward to an already-running app.
-    let maintenance_mode = cli_args.cleanup_only || cli_args.import_key_file.is_some();
+    let maintenance_mode = cli_args.cleanup_only;
     let headless_mode = maintenance_mode
         || cli_args.transcribe_file.is_some()
         || cli_args.list_devices
@@ -865,6 +887,9 @@ pub fn run(cli_args: CliArgs) {
         .plugin(
             LogBuilder::new()
                 .level(log::LevelFilter::Trace) // Set to most verbose level globally
+                // WebSocket dependency tracing includes raw credentials and audio.
+                .level_for("tungstenite", log::LevelFilter::Off)
+                .level_for("tokio_tungstenite", log::LevelFilter::Off)
                 .max_file_size(500_000)
                 .rotation_strategy(RotationStrategy::KeepOne)
                 .clear_targets()
@@ -971,11 +996,7 @@ pub fn run(cli_args: CliArgs) {
 
             // Maintenance runs before model setup and never opens the history
             // database: the scheduled invocation is strictly audio expiry.
-            // A key file is read only when explicitly supplied by CLI.
             if maintenance_mode {
-                let imported = cli_args.import_key_file.as_ref().map(|path| {
-                    dictation_cleanup::import_validation_key(app.handle(), path).is_ok()
-                });
                 let cleaned = crate::portable::app_data_dir(app.handle())
                     .ok()
                     .and_then(|root| {
@@ -988,12 +1009,12 @@ pub fn run(cli_args: CliArgs) {
                 let meeting_cleaned=crate::portable::app_data_dir(app.handle()).ok()
                     .is_some_and(|root|meetings::commands::prune_data_root(&root).is_ok());
                 if let Some(path) = &cli_args.maintenance_report {
-                    let report = serde_json::json!({"key_imported": imported, "audio_cleanup_ok": cleaned, "meeting_cleanup_ok":meeting_cleaned});
+                    let report = serde_json::json!({"key_imported": null, "audio_cleanup_ok": cleaned, "meeting_cleanup_ok":meeting_cleaned});
                     if let Ok(body) = serde_json::to_vec_pretty(&report) {
                         let _ = std::fs::write(path, body);
                     }
                 }
-                std::process::exit(if imported != Some(false) && cleaned && meeting_cleaned { 0 } else { 1 });
+                std::process::exit(if cleaned && meeting_cleaned { 0 } else { 1 });
             }
 
             // Configure before any VAD/ASR session is constructed. Shared pools

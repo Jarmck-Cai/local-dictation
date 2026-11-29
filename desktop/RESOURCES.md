@@ -17,7 +17,11 @@
 
 ## 本地中文分词
 
-极简词表使用 [jieba-rs 0.11.0](https://github.com/messense/jieba-rs/tree/v0.11.0) 的默认内置词典进行本地中文分词，不启用 TF-IDF 或 TextRank。代码及词典随依赖版本固定，校验值见 Cargo.lock；MIT 许可随应用保留在 `resources/jieba-rs-LICENSE.txt`。分词仅用于词表收集，不调用网络、不参与自动替换或云端提示，也不保证发现所有专名或判断识别正确性。
+极简词表使用 [jieba-rs 0.11.0](https://github.com/messense/jieba-rs/tree/v0.11.0) 的默认内置词典进行本地中文分词，不启用 TF-IDF 或 TextRank。代码及词典随依赖版本固定，校验值见 Cargo.lock，MIT 许可随应用保留在 `resources/jieba-rs-LICENSE.txt`。分词在本机运行。启用网关词库同步时，选定的技术词可同步到网关并作为识别提示。
+
+## 首页横幅
+
+`src/assets/home-banner.webp` 由本项目界面原型的原创生成图转码，随应用打包。桌面端直接从本地资源加载。
 
 ## 安装包中的第三方许可
 

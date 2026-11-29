@@ -742,6 +742,8 @@
     "productName": "轻述",
     "preview": "Windows preview",
     "navigation": "Main navigation",
+    "collapseSidebar": "Collapse sidebar",
+    "expandSidebar": "Expand sidebar",
     "tagline": "Local recognition · Hold to speak · Release to insert",
     "sidebarNote": "Audio stays on this computer.\nYou decide when to send.",
     "retry": "Retry",
@@ -795,30 +797,22 @@
       "title": "Text cleanup",
       "description": "Conservatively tidy punctuation and clear errors, preserving language, numbers, negation, paths, and arguments.",
       "mode": "Text cleanup mode",
+      "options": "Cleanup options",
       "modes": {
-        "claude": "Claude",
-        "local": "Local model",
-        "off": "Off"
+        "local": "Local cleanup",
+        "off": "Off",
+        "cloud": "Cloud cleanup"
       },
       "hints": {
-        "claude": "Uses Claude Haiku 5.5. Transcript text and relevant vocabulary hints are sent; audio is not uploaded.",
         "local": "Connects to a compatible service on this computer. Failures keep the original text and do not switch to the cloud.",
-        "off": "Uses the original local transcript directly."
+        "off": "Uses the speech recognition result directly.",
+        "cloud": "Cleans up the final transcript through your configured gateway. Keeps the transcript if the gateway is unavailable."
       },
-      "fallback": "Slow or failed cleanup uses the complete local transcript with confirmed vocabulary.",
+      "fallback": "If cleanup is slow or fails, the transcript with confirmed vocabulary is used.",
       "saved": "Cleanup settings saved",
       "saveFailed": "Settings were not saved. Check the local address and model name, then retry.",
       "loadFailed": "Cleanup settings could not be read.",
       "save": "Save settings",
-      "keyLabel": "Claude API key",
-      "keyPlaceholder": "Enter a new key (never shown after saving)",
-      "keyConfigured": "Claude key configured (never displayed)",
-      "keyMissing": "No Claude key configured. The original transcript will be used.",
-      "saveKey": "Save key",
-      "removeKey": "Remove key",
-      "keySaved": "Key saved in Windows secure storage",
-      "keyRemoved": "Claude key removed",
-      "keyFailed": "The key operation did not finish. Please retry.",
       "localAddress": "Local cleanup address",
       "localAddressPlaceholder": "http://127.0.0.1:11434/v1",
       "localModel": "Model name",
@@ -853,6 +847,7 @@
       "copy": "Copy",
       "collapse": "Collapse transcript",
       "today": "Today",
+      "loadOlder": "Show older transcriptions",
       "yesterday": "Yesterday",
       "recordCount": "{{count}} records",
       "loadMore": "Load more transcripts",
@@ -968,7 +963,15 @@
         "unicode_input_submitted": "System accepted input; remote insertion unconfirmed",
         "unicode_input_submitted_copy_failed": "System accepted input; clipboard copy incomplete; check the remote field",
         "paste_unconfirmed": "Complete text arrival unconfirmed; check the input field",
-        "paste_skipped": "Automatic input skipped; copy from history"
+        "paste_skipped": "Automatic input skipped; copy from history",
+        "gateway_timeout": "Cloud gateway timed out; local fallback used",
+        "gateway_unreachable": "Cloud gateway unreachable; local fallback used",
+        "gateway_unauthorized": "Cloud gateway token rejected; local fallback used",
+        "gateway_upstream_error": "Cloud gateway upstream unavailable; local fallback used",
+        "gateway_http_error": "Cloud gateway error; local fallback used",
+        "cleanup_not_configured": "Gateway cleanup not configured; raw transcript used",
+        "gateway_cleanup_unavailable": "Cloud cleanup unavailable, transcript kept",
+        "gateway_cleanup_rejected": "Cloud cleanup rejected, transcript kept"
       },
       "cleanupFallback": "Cleanup fallback: {{reason}}",
       "cleanupFallbackUnknown": "Cleanup did not finish; local transcript retained",
@@ -1050,6 +1053,9 @@
     "preferencesTitle": "Input and appearance",
     "usage": {
       "title": "Recent usage",
+      "open": "View statistics",
+      "dailyTitle": "Daily transcriptions",
+      "dailyScope": "Today and the previous six calendar days",
       "period": "Last 7 days",
       "scope": "Retained records · up to 300",
       "transcriptions": "Transcriptions",
@@ -1069,19 +1075,85 @@
     "footer": {
       "separator": "·",
       "mode": "{{mode}} · {{strength}}",
+      "cloudGatewayMode": "Cloud gateway · offline local fallback",
+      "cloudRecognition": "Cloud recognition",
+      "localRecognition": "Local recognition",
       "modeUnavailable": "Cleanup status unavailable",
-      "cloudPaused": "Claude cleanup paused",
+      "cloudPaused": "Cloud cleanup paused",
       "shortcut": "Hold {{shortcut}} to speak",
+      "shortcutWithKey": "Hold <keycap>{{shortcut}}</keycap> to speak",
       "dataHelp": "View data handling for the current mode",
       "dataTitle": "How this mode handles data",
       "audioLocal": "Audio is recognized locally and is not uploaded.",
+      "audioCloudGateway": "Cloud recognition forwards audio through the gateway over an encrypted connection. Audio is not stored on the gateway, and local recognition is available as a fallback.",
       "dataModes": {
-        "claude": "When Claude cleanup is enabled, transcript text and relevant vocabulary hints are sent to Claude.",
         "local": "Transcript text is sent to the configured local compatible service. Failure does not switch to cloud cleanup.",
-        "off": "Cleanup is off. Local recognition and confirmed vocabulary are used directly."
+        "off": "Cleanup is off. The transcript is used directly with confirmed vocabulary.",
+        "cloud": "Cloud cleanup sends the final transcript and relevant vocabulary hints to the gateway."
       }
     },
+    "cloudGateway": {
+      "title": "Cloud connection",
+      "description": "With cloud recognition enabled, dictation audio is sent to the gateway and recognition service. A compatible gateway can transcribe as you speak.",
+      "loadFailed": "Could not load cloud gateway settings.",
+      "modeLabel": "Recognition mode",
+      "modes": {
+        "cloud_first": "Cloud first",
+        "local_only": "Local recognition"
+      },
+      "banners": {
+        "cloudActive": "Cloud recognition is active with local fallback.",
+        "cloudUnconfiguredLocal": "Set up the cloud connection to use cloud recognition. Currently using local recognition.",
+        "localOnly": "Local recognition is active."
+      },
+      "connectionConfigured": "Gateway configured",
+      "connectionUnconfigured": "Gateway setup needed",
+      "saveRecognitionMode": "Save recognition mode",
+      "urlLabel": "Gateway address",
+      "urlPlaceholder": "https://dictation.astrmind.com",
+      "tokenLabel": "Device access token",
+      "tokenPlaceholder": "Enter device token (encrypted via Windows DPAPI, never echoed)",
+      "tokenConfigured": "Device token saved in Windows DPAPI secure storage (never displayed)",
+      "tokenMissing": "No device token configured yet",
+      "saveToken": "Save token",
+      "removeToken": "Remove token",
+      "tokenSaved": "Device token encrypted and saved",
+      "tokenRemoved": "Device token removed",
+      "autoSync": "Automatically sync technical vocabulary across devices",
+      "autoSyncHint": "Syncs confirmed rules, manual words, and liked/frequent technical terms with your gateway SQLite store.",
+      "testConnection": "Test connection",
+      "testing": "Testing…",
+      "testSuccess": "Gateway connected ({{ms}} ms)",
+      "testStatusAuthenticated": "Authenticated as device \"{{device}}\" · {{ms}} ms",
+      "testStatusUnauthorized": "Gateway reachable ({{ms}} ms), but device token was rejected",
+      "testStatusUpstream": "ASR: {{asr}} · Cleanup: {{cleanup}} · Synced terms: {{vocab}} (rev {{rev}})",
+      "notReady": "Not configured",
+      "syncSummary": "Synced active terms: {{count}} · Revision {{revision}}",
+      "syncNow": "Sync vocabulary",
+      "syncSuccess": "Vocabulary synced ({{active}} active terms, rev {{revision}})",
+      "save": "Save gateway settings",
+      "saved": "Cloud gateway settings saved",
+      "errors": {
+        "invalid_gateway_url": "Enter a valid http:// or https:// gateway URL without credentials or query strings.",
+        "invalid_gateway_token": "Device token must be at least 12 printable ASCII characters without spaces.",
+        "missing_gateway_url": "Enter the gateway address first.",
+        "missing_gateway_token": "Save a device access token first.",
+        "gateway_unauthorized": "Device token was rejected by the gateway (401).",
+        "gateway_timeout": "Gateway connection timed out.",
+        "gateway_unreachable": "Could not reach the gateway address.",
+        "generic": "Gateway operation did not finish. Check your settings and retry."
+      },
+      "available": "Ready"
+    },
     "autoPaste": {
+      "blockedAndCopied": {
+        "title": "Text was not inserted",
+        "description": "The result was copied to your clipboard."
+      },
+      "uncertainAndCopied": {
+        "title": "Input is unconfirmed",
+        "description": "The result was copied to your clipboard. Check the input field before pasting to avoid duplicates."
+      },
       "clipboard_busy": {
         "title": "Clipboard is busy",
         "description": "Another app is holding the clipboard, so no text was inserted. Place the cursor in the target field and try your manual paste shortcut shortly, or copy the result."

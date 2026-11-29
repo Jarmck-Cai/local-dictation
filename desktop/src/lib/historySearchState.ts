@@ -28,8 +28,8 @@ export interface HistorySearchSnapshot {
   expandedId: number | null;
 }
 
-export const recentHistoryEntries = (entries: HistoryEntry[]) =>
-  entries.slice(0, 15);
+export const recentHistoryEntries = (entries: HistoryEntry[], limit = 15) =>
+  entries.slice(0, limit);
 
 /** Full-history pages never mutate the shared history/usage cache. */
 export class HistorySearchState {
@@ -145,7 +145,8 @@ export class HistorySearchState {
     this.cursors = [null];
     this.nextCursor = null;
     this.publish({ anchorId: null, refreshAvailable: false });
-    await this.read();
+    this.dirty = true;
+    if (this.active) await this.read();
   }
 
   retry(): Promise<void> {

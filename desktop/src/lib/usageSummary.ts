@@ -49,12 +49,25 @@ export function summarizeUsage(
   let characters = 0;
   let estimatedSamples = 0;
   let savedMs = 0;
+  const today = new Date(now);
+  const daily = Array.from({ length: 7 }, (_, index) => ({
+    date: new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - 6 + index,
+    ),
+    count: 0,
+  }));
+  const byDay = new Map(daily.map((day) => [day.date.getTime(), day]));
   for (const entry of records) {
     const text = historyFinalText(entry);
     const count = Array.from(text.replace(/\s/gu, "")).length;
     if (!count) continue;
     transcriptions += 1;
     characters += count;
+    const recordedDay = new Date(entry.timestamp * 1000);
+    const day = byDay.get(recordedDay.setHours(0, 0, 0, 0));
+    if (day) day.count += 1;
     const timing = timings.get(entry.id);
     if (
       !timing ||
@@ -73,5 +86,12 @@ export function summarizeUsage(
     estimatedSamples += 1;
     savedMs += Math.max(0, referenceMs - timing.recording_ms - timing.total_ms);
   }
-  return { records, transcriptions, characters, estimatedSamples, savedMs };
+  return {
+    records,
+    transcriptions,
+    characters,
+    estimatedSamples,
+    savedMs,
+    daily,
+  };
 }

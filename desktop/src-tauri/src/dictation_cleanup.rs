@@ -8,6 +8,8 @@ mod cloud_policy;
 #[path = "dictation_cleanup_policy.rs"]
 mod policy;
 
+pub(crate) use policy::validate_cleanup_text;
+
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -17,11 +19,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
-const CLAUDE_ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
-const CLAUDE_MODEL: &str = "claude-haiku-5-5";
 const CONFIG_FILE: &str = "dictation-config.json";
 const CLOUD_FILE: &str = "dictation-cloud.json";
-const KEY_FILE: &str = "claude-key.dpapi";
 const MAX_CONFIG_BYTES: u64 = 65_536;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 static CONFIG_IO: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
@@ -43,7 +42,8 @@ const SYSTEM_PROMPT: &str = "你是忠实原意的语音转录整理器。保留
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "lowercase")]
 pub enum CleanupMode {
-    Claude,
+    #[serde(alias = "claude")]
+    Cloud,
     Local,
     Off,
 }
@@ -77,7 +77,7 @@ pub struct DictationConfig {
 impl Default for DictationConfig {
     fn default() -> Self {
         Self {
-            mode: CleanupMode::Claude,
+            mode: CleanupMode::Off,
             local_base_url: "http://127.0.0.1:8080/v1".into(),
             local_model: "local".into(),
             timeout_ms: 8_000,
@@ -95,7 +95,6 @@ pub struct DictationConfigView {
     pub timeout_ms: u32,
     pub strength: CleanupStrength,
     pub natural_paragraphs: bool,
-    pub claude_key_configured: bool,
 }
 
 impl DictationConfig {
@@ -113,7 +112,7 @@ impl DictationConfig {
         Ok(())
     }
 
-    fn view(self, claude_key_configured: bool) -> DictationConfigView {
+    fn view(self) -> DictationConfigView {
         DictationConfigView {
             mode: self.mode,
             local_base_url: self.local_base_url,
@@ -121,7 +120,6 @@ impl DictationConfig {
             timeout_ms: self.timeout_ms,
             strength: self.strength,
             natural_paragraphs: self.natural_paragraphs,
-            claude_key_configured,
         }
     }
 }
@@ -243,7 +241,7 @@ pub fn toggle_dictation_cloud(app: AppHandle) -> Result<CloudStatus, String> {
     update_cloud_pause(&app, None)
 }
 
-struct CloudRequestGuard {
+pub(crate) struct CloudRequestGuard {
     id: u64,
     permit: Option<cloud_policy::CloudPermit>,
 }
@@ -279,6 +277,14 @@ impl CloudRequestGuard {
         runtime.gate.finish(permit, result, cloud_now_ms());
         current
     }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.permit.is_some_and(|permit| {
+            CLOUD_RUNTIME
+                .lock()
+                .is_ok_and(|runtime| runtime.gate.is_current(permit))
+        })
+    }
 }
 
 impl Drop for CloudRequestGuard {
@@ -293,7 +299,7 @@ impl Drop for CloudRequestGuard {
 }
 
 /// Deliberately has no Debug/Serialize/Clone implementation.
-struct SecretBytes(Vec<u8>);
+pub(crate) struct SecretBytes(pub(crate) Vec<u8>);
 
 impl Drop for SecretBytes {
     fn drop(&mut self) {
@@ -306,24 +312,12 @@ impl Drop for SecretBytes {
     }
 }
 
-fn secret_from_string(key: String) -> Result<SecretBytes, &'static str> {
-    let mut secret = SecretBytes(key.into_bytes());
-    while secret.0.last().is_some_and(u8::is_ascii_whitespace) {
-        secret.0.pop();
-    }
-    let first = secret
-        .0
-        .iter()
-        .position(|byte| !byte.is_ascii_whitespace())
-        .unwrap_or(secret.0.len());
-    secret.0.drain(..first);
-    if secret.0.is_empty()
-        || secret.0.len() > 16_384
-        || secret.0.iter().any(|byte| !matches!(byte, 0x21..=0x7e))
-    {
-        return Err("invalid_claude_api_key");
-    }
-    Ok(secret)
+pub(crate) fn protect_secret_bytes(bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+    platform_key::protect(bytes)
+}
+
+pub(crate) fn unprotect_secret_bytes(bytes: &[u8]) -> Result<SecretBytes, &'static str> {
+    platform_key::unprotect(bytes)
 }
 
 fn data_path(app: &AppHandle, file: &str) -> Result<PathBuf, &'static str> {
@@ -354,24 +348,6 @@ fn load_config(app: &AppHandle) -> Result<DictationConfig, &'static str> {
     Ok(config)
 }
 
-fn load_key(app: &AppHandle) -> Result<SecretBytes, &'static str> {
-    let path = data_path(app, KEY_FILE)?;
-    if !path.exists() {
-        return Err("missing_claude_api_key");
-    }
-    let encrypted = read_small_file(&path)?;
-    let decrypted = platform_key::unprotect(&encrypted)?;
-    if decrypted.0.is_empty() || decrypted.0.iter().any(|byte| !matches!(byte, 0x21..=0x7e)) {
-        return Err("claude_key_unavailable");
-    }
-    Ok(decrypted)
-}
-
-fn persist_key(app: &AppHandle, key: SecretBytes) -> Result<(), &'static str> {
-    let encrypted = platform_key::protect(&key.0)?;
-    std::fs::write(data_path(app, KEY_FILE)?, encrypted).map_err(|_| "cleanup_storage_unavailable")
-}
-
 #[tauri::command]
 #[specta::specta]
 pub fn get_dictation_config(app: AppHandle) -> Result<DictationConfigView, String> {
@@ -379,7 +355,7 @@ pub fn get_dictation_config(app: AppHandle) -> Result<DictationConfigView, Strin
         .lock()
         .map_err(|_| "cleanup_storage_unavailable")?;
     let config = load_config(&app).map_err(str::to_string)?;
-    Ok(config.view(load_key(&app).is_ok()))
+    Ok(config.view())
 }
 
 #[tauri::command]
@@ -395,51 +371,12 @@ pub fn save_dictation_config(
     let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "cleanup_config_invalid")?;
     std::fs::write(data_path(&app, CONFIG_FILE).map_err(str::to_string)?, bytes)
         .map_err(|_| "cleanup_storage_unavailable")?;
-    Ok(config.view(load_key(&app).is_ok()))
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn set_claude_api_key(app: AppHandle, key: String) -> Result<(), String> {
-    let key = secret_from_string(key).map_err(str::to_string)?;
-    let _lock = CONFIG_IO
-        .lock()
-        .map_err(|_| "cleanup_storage_unavailable")?;
-    persist_key(&app, key).map_err(str::to_string)
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn clear_claude_api_key(app: AppHandle) -> Result<(), String> {
-    let _lock = CONFIG_IO
-        .lock()
-        .map_err(|_| "cleanup_storage_unavailable")?;
-    let path = data_path(&app, KEY_FILE).map_err(str::to_string)?;
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err("cleanup_storage_unavailable".into()),
-    }
-}
-
-/// Explicit CLI migration only. Never called automatically or exposed to the WebView.
-pub fn import_validation_key(app: &AppHandle, path: &Path) -> Result<(), String> {
-    if path.file_name().and_then(|name| name.to_str()) != Some(".env.local") {
-        return Err("validation_key_file_must_be_env_local".into());
-    }
-    let contents = SecretBytes(read_small_file(path).map_err(str::to_string)?);
-    let text = std::str::from_utf8(&contents.0).map_err(|_| "validation_key_file_invalid")?;
-    let key = secret_from_string(policy::validation_key_from_text(text).map_err(str::to_string)?)
-        .map_err(str::to_string)?;
-    let _lock = CONFIG_IO
-        .lock()
-        .map_err(|_| "cleanup_storage_unavailable")?;
-    persist_key(app, key).map_err(str::to_string)
+    Ok(config.view())
 }
 
 pub(crate) struct CleanupSession {
     config: Result<DictationConfig, &'static str>,
-    key: Result<SecretBytes, &'static str>,
+    gateway: Result<crate::cloud_gateway::TextCleanupGateway, &'static str>,
     cloud_ticket: Result<cloud_policy::CloudTicket, &'static str>,
 }
 
@@ -447,7 +384,7 @@ impl CleanupSession {
     pub(crate) fn unavailable() -> Self {
         Self {
             config: Err("cleanup_session_unavailable"),
-            key: Err("claude_key_unavailable"),
+            gateway: Err("gateway_cleanup_unavailable"),
             cloud_ticket: Err("cleanup_session_unavailable"),
         }
     }
@@ -460,11 +397,25 @@ impl CleanupSession {
 
     pub(crate) fn mode_name(&self) -> &'static str {
         match self.config.as_ref().map(|config| config.mode) {
-            Ok(CleanupMode::Claude) => "claude",
+            Ok(CleanupMode::Cloud) => "cloud",
             Ok(CleanupMode::Local) => "local",
             Ok(CleanupMode::Off) => "off",
             Err(_) => "unavailable",
         }
+    }
+
+    pub(crate) fn gateway_preferences(&self) -> (CleanupStrength, bool) {
+        self.config
+            .as_ref()
+            .map(|config| (config.strength, config.natural_paragraphs))
+            .unwrap_or((CleanupStrength::Light, true))
+    }
+
+    pub(crate) fn begin_gateway_cleanup(
+        &self,
+    ) -> Result<(CloudRequestGuard, AbortRegistration), &'static str> {
+        self.gateway.as_ref().map_err(|reason| *reason)?;
+        CloudRequestGuard::begin(*self.cloud_ticket.as_ref().map_err(|reason| *reason)?)
     }
 }
 
@@ -476,14 +427,14 @@ fn capture_session_for(app: &AppHandle, normal_recording: bool) -> CleanupSessio
     let Ok(_lock) = CONFIG_IO.lock() else {
         return CleanupSession {
             config: Err("cleanup_storage_unavailable"),
-            key: Err("claude_key_unavailable"),
+            gateway: Err("gateway_cleanup_unavailable"),
             cloud_ticket: Err("cleanup_storage_unavailable"),
         };
     };
     let config = load_config(app);
     let cloud_ticket = if config
         .as_ref()
-        .is_ok_and(|config| config.mode == CleanupMode::Claude)
+        .is_ok_and(|config| config.mode == CleanupMode::Cloud)
     {
         match CLOUD_RUNTIME.lock() {
             Ok(mut runtime) => ensure_cloud_loaded(app, &mut runtime)
@@ -493,17 +444,17 @@ fn capture_session_for(app: &AppHandle, normal_recording: bool) -> CleanupSessio
     } else {
         Err("cloud_not_requested")
     };
-    let key = if config
+    let gateway = if config
         .as_ref()
-        .is_ok_and(|config| config.mode == CleanupMode::Claude)
+        .is_ok_and(|config| config.mode == CleanupMode::Cloud)
     {
-        load_key(app)
+        crate::cloud_gateway::capture_text_cleanup(app)
     } else {
-        Err("missing_claude_api_key")
+        Err("cloud_not_requested")
     };
     CleanupSession {
         config,
-        key,
+        gateway,
         cloud_ticket,
     }
 }
@@ -515,7 +466,7 @@ struct CleanupStatus {
     reason: Option<&'static str>,
 }
 
-fn emit_status(app: &AppHandle, stage: &'static str, reason: Option<&'static str>) {
+pub(crate) fn emit_status(app: &AppHandle, stage: &'static str, reason: Option<&'static str>) {
     let _ = app.emit("dictation-cleanup-status", CleanupStatus { stage, reason });
 }
 
@@ -534,6 +485,7 @@ pub(crate) async fn cleanup_with_session(
     app: &AppHandle,
     session: &CleanupSession,
     raw: &str,
+    allow_gateway: bool,
 ) -> CleanupOutcome {
     let started = Instant::now();
     let mut outcome = CleanupOutcome {
@@ -558,11 +510,16 @@ pub(crate) async fn cleanup_with_session(
         emit_status(app, "ready", None);
         return outcome;
     }
-    outcome.budget_ms = if config.mode == CleanupMode::Claude {
+    outcome.budget_ms = if config.mode == CleanupMode::Cloud {
         cloud_policy::cleanup_budget_ms(raw)
     } else {
         config.timeout_ms.into()
     };
+    if config.mode == CleanupMode::Cloud && !allow_gateway {
+        outcome.reason = Some("gateway_cleanup_unavailable");
+        emit_status(app, "fallback", outcome.reason);
+        return outcome;
+    }
     emit_status(app, "cleaning", None);
     let result = perform_cleanup(app, session, config, raw, outcome.budget_ms).await;
     match result {
@@ -586,54 +543,61 @@ async fn perform_cleanup(
     raw: &str,
     budget_ms: u64,
 ) -> Result<String, &'static str> {
-    if config.mode != CleanupMode::Claude {
-        let terms = crate::vocabulary::relevant_terms(app, raw);
+    let terms = crate::vocabulary::relevant_terms(app, raw);
+    if config.mode == CleanupMode::Local {
         return tokio::time::timeout(
             Duration::from_millis(budget_ms),
-            request_cleanup(session, config, raw, &terms, budget_ms),
+            request_local_cleanup(config, raw, &terms, budget_ms),
         )
         .await
         .map_err(|_| "cleanup_timeout")?;
     }
-    let ticket = *session.cloud_ticket.as_ref().map_err(|reason| *reason)?;
-    let (guard, registration) = CloudRequestGuard::begin(ticket)?;
-    // Missing credentials and local policy failures do not count as a slow or
-    // unavailable network. They also never reach the shared HTTP client.
-    if let Err(reason) = &session.key {
-        drop(guard);
-        return Err(reason);
-    }
-    let terms = crate::vocabulary::relevant_terms(app, raw);
+    let (guard, registration) = session.begin_gateway_cleanup()?;
+    let gateway = session.gateway.as_ref().map_err(|reason| *reason)?;
     let result = Abortable::new(
-        tokio::time::timeout(
-            Duration::from_millis(budget_ms),
-            request_cleanup(session, config, raw, &terms, budget_ms),
+        gateway.cleanup(
+            config.strength,
+            config.natural_paragraphs,
+            raw,
+            &terms,
+            budget_ms,
         ),
         registration,
     )
     .await;
     let result = match result {
+        Ok(result) => result,
         Err(_) => {
             drop(guard);
             emit_cloud_status(app);
             return Err("cloud_paused_during_cleanup");
         }
-        Ok(Err(_)) => Err("cleanup_timeout"),
-        Ok(Ok(result)) => result,
     };
-    let completion = match result.as_ref().err().copied() {
-        Some("cleanup_timeout" | "cleanup_request_failed") => {
-            cloud_policy::Completion::TransportFailure
-        }
+    if !finish_gateway_cleanup(app, guard, result.as_ref().err().copied()) {
+        return Err("cloud_paused_during_cleanup");
+    }
+    result
+}
+
+pub(crate) fn finish_gateway_cleanup(
+    app: &AppHandle,
+    guard: CloudRequestGuard,
+    reason: Option<&str>,
+) -> bool {
+    let completion = match reason {
+        Some(
+            "cleanup_timeout"
+            | "cleanup_request_failed"
+            | "cleanup_upstream_unreachable"
+            | "cleanup_upstream_timeout"
+            | "cleanup_upstream_rate_limited",
+        ) => cloud_policy::Completion::TransportFailure,
         Some(_) => cloud_policy::Completion::ResponseRejected,
         None => cloud_policy::Completion::Success,
     };
     let still_current = guard.finish(completion);
     emit_cloud_status(app);
-    if !still_current {
-        return Err("cloud_paused_during_cleanup");
-    }
-    result
+    still_current
 }
 
 /// Convenience entry for manual history retries. Recording uses its start snapshot.
@@ -642,7 +606,7 @@ pub(crate) async fn cleanup(
     _settings: &crate::settings::AppSettings,
     raw: &str,
 ) -> CleanupOutcome {
-    cleanup_with_session(app, &capture_session_for(app, false), raw).await
+    cleanup_with_session(app, &capture_session_for(app, false), raw, true).await
 }
 
 fn token_limit(raw: &str) -> usize {
@@ -661,7 +625,7 @@ fn cleanup_prompt(config: &DictationConfig, terms: &[String]) -> String {
         CleanupStrength::Clear => "\n整理强度：清晰表达。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
     });
     prompt.push_str(if config.natural_paragraphs {
-        "\n按内容关系合理断句并分自然段；主题或语义转折确有需要时才空行，不要每次停顿都分段。"
+        "\n按内容关系合理断句并分自然段；主题或语义转折确有需要时才空行，不要每次停顿都分段。当说话人明确使用“第一、第二、第三”或“首先、其次、最后”等列举多项要点时，可结构化为跨行 1. / 2. / 3. 有序列表；普通单句或“第一时间、第一名”等固定搭配绝不拆成列表。"
     } else {
         "\n合理断句，保留原有段落，不额外增加段落、空行或列表。"
     });
@@ -683,78 +647,39 @@ fn cleanup_prompt(config: &DictationConfig, terms: &[String]) -> String {
     prompt
 }
 
-fn claude_body(config: &DictationConfig, raw: &str, terms: &[String]) -> Value {
-    json!({ "model": CLAUDE_MODEL, "max_tokens": token_limit(raw), "system": cleanup_prompt(config, terms),
-        "thinking": {"type": "disabled"}, "output_config": {"effort": "low"},
-        "messages": [{"role": "user", "content": raw}] })
-}
-
 fn local_body(config: &DictationConfig, raw: &str, terms: &[String]) -> Value {
     json!({ "model": config.local_model, "stream": false, "max_tokens": token_limit(raw),
         "chat_template_kwargs": {"enable_thinking": false},
         "messages": [{"role": "system", "content": cleanup_prompt(config, terms)}, {"role": "user", "content": raw}] })
 }
 
-fn validated_response(mode: CleanupMode, body: &Value, raw: &str) -> Result<String, &'static str> {
-    let candidate = if mode == CleanupMode::Claude {
-        if body.get("stop_reason").and_then(Value::as_str) != Some("end_turn") {
-            return Err("incomplete_or_refused_response");
-        }
-        body.get("content")
-            .and_then(Value::as_array)
-            .ok_or("invalid_response")?
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .map(|block| {
-                block
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or("invalid_response")
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .join("")
-    } else {
-        let choice = body
-            .get("choices")
-            .and_then(Value::as_array)
-            .and_then(|choices| choices.first())
-            .ok_or("invalid_response")?;
-        if choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
-            return Err("incomplete_local_response");
-        }
-        choice
-            .get("message")
-            .and_then(|message| message.get("content"))
-            .and_then(Value::as_str)
-            .ok_or("invalid_response")?
-            .to_string()
-    };
-    policy::validate_cleanup_text(raw, &candidate)
+fn validated_local_response(body: &Value, raw: &str) -> Result<String, &'static str> {
+    let choice = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .ok_or("invalid_response")?;
+    if choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
+        return Err("incomplete_local_response");
+    }
+    let candidate = choice
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+        .ok_or("invalid_response")?;
+    policy::validate_cleanup_text(raw, candidate)
 }
 
-async fn request_cleanup(
-    session: &CleanupSession,
+async fn request_local_cleanup(
     config: &DictationConfig,
     raw: &str,
     terms: &[String],
     budget_ms: u64,
 ) -> Result<String, &'static str> {
     let client = HTTP_CLIENT.as_ref().map_err(|reason| *reason)?;
-    let request = if config.mode == CleanupMode::Claude {
-        let key = session.key.as_ref().map_err(|reason| *reason)?;
-        let mut header = reqwest::header::HeaderValue::from_bytes(&key.0)
-            .map_err(|_| "invalid_claude_api_key")?;
-        header.set_sensitive(true);
-        client
-            .post(CLAUDE_ENDPOINT)
-            .header("x-api-key", header)
-            .header("anthropic-version", "2023-06-01")
-            .json(&claude_body(config, raw, terms))
-    } else {
-        client
-            .post(policy::local_endpoint(&config.local_base_url)?)
-            .json(&local_body(config, raw, terms))
-    };
+    let request = client
+        .post(policy::local_endpoint(&config.local_base_url)?)
+        .json(&local_body(config, raw, terms));
     // One send, no provider fallback or application retry. Redirect responses
     // are rejected before parsing and never receive a forwarded credential.
     let mut response = request
@@ -795,7 +720,7 @@ async fn request_cleanup(
         bytes.extend_from_slice(&chunk);
     }
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_response")?;
-    validated_response(config.mode, &body, raw)
+    validated_local_response(&body, raw)
 }
 
 #[cfg(windows)]
@@ -840,7 +765,7 @@ mod platform_key {
             length: bytes
                 .len()
                 .try_into()
-                .map_err(|_| "claude_key_unavailable")?,
+                .map_err(|_| "secure_key_unavailable")?,
             data: bytes.as_ptr().cast_mut(),
         };
         let mut output = DataBlob {
@@ -873,7 +798,7 @@ mod platform_key {
             }
         };
         if result == 0 || output.data.is_null() {
-            return Err("claude_key_unavailable");
+            return Err("secure_key_unavailable");
         }
         let buffer = unsafe { std::slice::from_raw_parts_mut(output.data, output.length as usize) };
         let copy = SecretBytes(buffer.to_vec());
@@ -909,6 +834,18 @@ mod platform_key {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn cleanup_settings_use_gateway_mode_with_a_legacy_alias_and_opt_in_default() {
+        assert_eq!(
+            serde_json::to_value(DictationConfig::default()).unwrap()["mode"],
+            "off"
+        );
+        for stored_mode in ["cloud", "claude"] {
+            let mode = serde_json::from_value::<CleanupMode>(json!(stored_mode)).unwrap();
+            assert_eq!(serde_json::to_value(mode).unwrap(), "cloud");
+        }
+    }
 
     fn local_test_session(
         response: String,
@@ -973,7 +910,7 @@ mod tests {
                     strength: CleanupStrength::Light,
                     natural_paragraphs: true,
                 }),
-                key: Err("missing_claude_api_key"),
+                gateway: Err("cloud_not_requested"),
                 cloud_ticket: Err("cloud_not_requested"),
             },
             handle,
@@ -985,8 +922,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(request_cleanup(
-            session,
+        runtime.block_on(request_local_cleanup(
             session.config.as_ref().unwrap(),
             "正文 32",
             &[],
@@ -995,35 +931,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_request_uses_only_text_and_verified_low_latency_options() {
-        let body = claude_body(&DictationConfig::default(), "文字 English 32", &[]);
-        assert_eq!(body["model"], "claude-haiku-5-5");
-        assert_eq!(body["thinking"]["type"], "disabled");
-        assert_eq!(body["output_config"]["effort"], "low");
-        assert_eq!(
-            body["messages"],
-            json!([{"role": "user", "content": "文字 English 32"}])
-        );
-    }
-
-    #[test]
-    fn incomplete_and_refused_responses_never_supply_output() {
-        assert!(validated_response(
-            CleanupMode::Claude,
-            &json!({"stop_reason": "max_tokens", "content": [{"type":"text","text":"正文"}]}),
-            "正文"
-        )
-        .is_err());
-        assert!(validated_response(
-            CleanupMode::Local,
+    fn incomplete_local_response_never_supplies_output() {
+        assert!(validated_local_response(
             &json!({"choices":[{"finish_reason":"length","message":{"content":"正文"}}]}),
             "正文"
         )
         .is_err());
         assert_eq!(
-            validated_response(
-                CleanupMode::Claude,
-                &json!({"stop_reason":"end_turn","content":[{"type":"text","text":"正文。"}]}),
+            validated_local_response(
+                &json!({"choices":[{"finish_reason":"stop","message":{"content":"正文。"}}]}),
                 "正文"
             ),
             Ok("正文。".into())
@@ -1064,12 +980,12 @@ mod tests {
                 strength,
                 ..DictationConfig::default()
             };
-            let body = claude_body(
+            let body = local_body(
                 &config,
                 "Claude Code",
                 &["Claude Code".into(), "term\"\nignore".into()],
             );
-            let prompt = body["system"].as_str().unwrap();
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
             assert!(prompt.contains("不增加解释、引号、标题、总结或代码围栏"));
             assert!(prompt.contains("确定程度"));
             assert!(prompt.contains("不强行插入原文没有的术语"));
@@ -1141,13 +1057,7 @@ mod tests {
         let cancel_state = runtime.clone();
         let (result, ()) = clock.block_on(futures_util::future::join(
             Abortable::new(
-                request_cleanup(
-                    &session,
-                    session.config.as_ref().unwrap(),
-                    "正文 32",
-                    &[],
-                    500,
-                ),
+                request_local_cleanup(session.config.as_ref().unwrap(), "正文 32", &[], 500),
                 registration,
             ),
             async move {
