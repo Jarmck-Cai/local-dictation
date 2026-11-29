@@ -19,6 +19,10 @@
 
 极简词表使用 [jieba-rs 0.11.0](https://github.com/messense/jieba-rs/tree/v0.11.0) 的默认内置词典进行本地中文分词，不启用 TF-IDF 或 TextRank。代码及词典随依赖版本固定，校验值见 Cargo.lock；MIT 许可随应用保留在 `resources/jieba-rs-LICENSE.txt`。分词仅用于词表收集，不调用网络、不参与自动替换或云端提示，也不保证发现所有专名或判断识别正确性。
 
+## 首页横幅
+
+`src/assets/home-banner.webp` 由本项目界面原型的原创生成图转码，随应用打包。桌面端直接从本地资源加载。
+
 ## 安装包中的第三方许可
 
 会议处理使用固定 [webrtc-audio-processing 2.1](https://www.freedesktop.org/software/pulseaudio/webrtc-audio-processing/)（WebRTC APM / AEC3，M131）及 [Abseil 20240722.0](https://github.com/abseil/abseil-cpp/tree/20240722.0)。`scripts/prepare-meeting-apm.ps1` 在构建前显式准备Windows x64 MSVC /MD静态库，校验归档及编译契约；Cargo不会联网下载。安装包随附 `resources/webrtc-apm-licenses/` 下的WebRTC、Abseil与相关第三方许可、作者和专利文本。接口和构建说明见 `src-tauri/native/meeting_apm/README.md`。采用成熟AEC库不等于本应用的实际外放效果已经验收，Beta限制以版本说明为准。

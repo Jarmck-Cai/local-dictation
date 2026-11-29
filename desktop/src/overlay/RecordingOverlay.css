@@ -232,7 +232,7 @@
   color: var(--color-text);
   font-size: 13px;
   line-height: 1.5;
-  text-align: start;
+  text-align: center;
 }
 .ov-stage.top .scard.error {
   flex-direction: column;
@@ -251,8 +251,12 @@
   margin: 0;
   color: var(--s-muted);
 }
+.error-message .error-detail {
+  text-align: start;
+}
 .error-actions {
   display: flex;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 8px;
 }
@@ -287,6 +291,32 @@
 .error-copy-failure {
   margin: 8px 0 0;
   color: var(--color-error);
+}
+.error-countdown {
+  height: 2px;
+  align-self: stretch;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--s-border);
+}
+.error-countdown > div {
+  height: 100%;
+  background: var(--color-logo-stroke);
+  transform-origin: left;
+  animation: error-countdown linear forwards;
+}
+[dir="rtl"] .error-countdown > div {
+  transform-origin: right;
+}
+@keyframes error-countdown {
+  to {
+    transform: scaleX(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .error-countdown > div {
+    animation: none;
+  }
 }
 
 /* text region — auto-height open via grid-rows trick; region fades as a whole */

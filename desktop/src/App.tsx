@@ -120,6 +120,13 @@ function App() {
       }
     });
     void register<unknown>("paste-error", (payload) => {
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "clipboard_copied" in payload &&
+        payload.clipboard_copied === true
+      )
+        return; // The native recovery panel already confirms the copy.
       const code = pasteErrorCode(payload);
       toast.error(
         t(
@@ -225,8 +232,10 @@ function App() {
           activeSection={currentSection}
           onSectionChange={setCurrentSection}
         />
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          {currentSection !== "meetings" && (
+        <main
+          className={`flex-1 min-w-0 flex flex-col overflow-hidden${statusAtTop ? " qs-home-active" : ""}`}
+        >
+          {!statusAtTop && currentSection !== "meetings" && (
             <header key="title" className="qs-page-header shrink-0">
               <h1 className="qs-page font-semibold text-2xl">
                 {t(SECTIONS_CONFIG[currentSection].labelKey)}
@@ -239,14 +248,16 @@ function App() {
             ref={scrollRef}
             className={`qs-content flex-1 overflow-y-auto${currentSection === "meetings" ? " qs-meeting-container" : ""}`}
           >
-            {isMac && <AccessibilityPermissions />}
             {isMac && (
-              <MacGatewaySetup
-                onConfigure={() => {
-                  setOpenGateway(true);
-                  setCurrentSection("general");
-                }}
-              />
+              <div className="qs-mac-setup shrink-0 empty:hidden">
+                <AccessibilityPermissions />
+                <MacGatewaySetup
+                  onConfigure={() => {
+                    setOpenGateway(true);
+                    setCurrentSection("general");
+                  }}
+                />
+              </div>
             )}
             {!isMac && microphoneDenied && (
               <div className="max-w-3xl mx-auto mb-5 rounded-lg border border-warning/25 bg-warning/10 p-4 space-y-3">
@@ -272,17 +283,29 @@ function App() {
                 </div>
               </div>
             )}
-            {Object.entries(SECTIONS_CONFIG).map(([id, section]) => {
-              const Section = section.component;
+            {(Object.keys(SECTIONS_CONFIG) as SidebarSection[]).map((id) => {
+              const Section =
+                id === "history" ? null : SECTIONS_CONFIG[id].component;
               return (
                 <div
                   key={id}
                   hidden={currentSection !== id}
                   className={
-                    id === "meetings" ? "qs-meeting-section" : undefined
+                    id === "meetings"
+                      ? "qs-meeting-section"
+                      : id === "history"
+                        ? "qs-history-section"
+                        : undefined
                   }
                 >
-                  <Section {...(id === "general" ? { openGateway } : {})} />
+                  {Section ? (
+                    <Section {...(id === "general" ? { openGateway } : {})} />
+                  ) : (
+                    <SECTIONS_CONFIG.history.component
+                      active={statusAtTop}
+                      onOpenUsage={() => setCurrentSection("usage")}
+                    />
+                  )}
                 </div>
               );
             })}

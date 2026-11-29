@@ -1,5 +1,5 @@
 use crate::actions::paste_delivery::clipboard_submission;
-use crate::actions::paste_delivery::Submission;
+use crate::actions::paste_delivery::{PasteFailure, Submission};
 use crate::dictation_lifecycle::normalize_output;
 use crate::input::{self, EnigoState};
 #[cfg(target_os = "linux")]
@@ -805,7 +805,15 @@ fn validate_paste_method(paste_method: PasteMethod) -> Result<(), String> {
 }
 
 pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
-    paste_with_cancellation(text, app_handle, || false, true).map(|_| ())
+    paste_with_cancellation(
+        text,
+        app_handle,
+        || false,
+        true,
+        #[cfg(target_os = "macos")]
+        &mut false,
+    )
+    .map(|_| ())
 }
 
 /// A cancelled automatic task must never inject after a clipboard/keyboard wait.
@@ -814,10 +822,23 @@ pub(crate) fn paste_cancellable(
     app_handle: AppHandle,
     #[cfg(target_os = "macos")] is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
     #[cfg(not(target_os = "macos"))] is_cancelled: impl Fn() -> bool,
-) -> Result<Submission, String> {
-    // Windows automatic tasks use the synchronous protected transaction below,
-    // including cancellation and restoration before the worker releases its guard.
-    paste_with_cancellation(text, app_handle, is_cancelled, false)
+) -> Result<Submission, PasteFailure> {
+    #[cfg(target_os = "macos")]
+    let mut clipboard_copied = false;
+    #[cfg(not(target_os = "macos"))]
+    let clipboard_copied = false;
+    paste_with_cancellation(
+        text,
+        app_handle,
+        is_cancelled,
+        false,
+        #[cfg(target_os = "macos")]
+        &mut clipboard_copied,
+    )
+    .map_err(|code| PasteFailure {
+        code,
+        clipboard_copied,
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -946,6 +967,7 @@ fn paste_with_cancellation(
     #[cfg(target_os = "macos")] is_cancelled: impl Fn() -> bool + Send + Sync + 'static,
     #[cfg(not(target_os = "macos"))] is_cancelled: impl Fn() -> bool,
     allow_reliable: bool,
+    #[cfg(target_os = "macos")] clipboard_copied: &mut bool,
 ) -> Result<Submission, String> {
     if is_cancelled() {
         return Ok(Submission::Cancelled);
@@ -1010,6 +1032,7 @@ fn paste_with_cancellation(
                     paste_method,
                     settings.clipboard_handling,
                     is_cancelled,
+                    clipboard_copied,
                 ) {
                     Ok(true) => Ok(Submission::ClipboardReadObserved),
                     Ok(false) => Err("automatic_paste_unconfirmed".into()),
@@ -1154,6 +1177,7 @@ pub(crate) fn paste_latest_preserving_clipboard(
             method,
             ClipboardHandling::DontModify,
             is_cancelled,
+            &mut false,
         )
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]

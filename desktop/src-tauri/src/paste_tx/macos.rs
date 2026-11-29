@@ -161,13 +161,18 @@ struct Pending {
     injection: Result<(), String>,
 }
 
+struct Settlement {
+    result: Result<bool, String>,
+    clipboard_copied: bool,
+}
+
 impl Pending {
     fn finish(
         self,
         text: &str,
         handling: ClipboardHandling,
         cancelled: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Settlement, String> {
         let (read, lost, failed) = {
             let st = self.state.lock().map_err(|_| "manual_paste_unavailable")?;
             (
@@ -201,11 +206,17 @@ impl Pending {
         if cancelled {
             return Err("manual_paste_cancelled".into());
         }
-        self.injection?;
-        if failed {
-            return Err("manual_paste_render_failed".into());
-        }
-        Ok(read)
+        let result = self.injection.and_then(|()| {
+            if failed {
+                Err("manual_paste_render_failed".into())
+            } else {
+                Ok(read)
+            }
+        });
+        Ok(Settlement {
+            result,
+            clipboard_copied: copy,
+        })
     }
 }
 
@@ -284,6 +295,7 @@ pub(crate) fn run(
     method: PasteMethod,
     handling: ClipboardHandling,
     cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    clipboard_copied: &mut bool,
 ) -> Result<bool, String> {
     let deadline = Instant::now() + Duration::from_millis(800);
     loop {
@@ -315,10 +327,12 @@ pub(crate) fn run(
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    on_main(app, move || {
+    let settlement = on_main(app, move || {
         let pending = PENDING
             .with(|slot| slot.borrow_mut().take())
             .ok_or("manual_paste_unavailable")?;
         pending.finish(&text, handling, cancelled())
-    })
+    })?;
+    *clipboard_copied = settlement.clipboard_copied;
+    settlement.result
 }

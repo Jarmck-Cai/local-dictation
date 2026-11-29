@@ -8,6 +8,7 @@ pub struct OverlayNotice {
     capture_generation: u64,
     capture_ready: bool,
     paste_error_code: Option<&'static str>,
+    clipboard_copied: bool,
 }
 
 impl OverlayNotice {
@@ -24,20 +25,23 @@ impl OverlayNotice {
             capture_generation: 0,
             capture_ready: false,
             paste_error_code: None,
+            clipboard_copied: false,
         }
     }
 
     pub fn report(&mut self, failure: u8) {
         if failure & Self::PASTE != 0 {
             self.paste_error_code = None;
+            self.clipboard_copied = false;
         }
         self.failures |= failure;
         self.failure_generation += 1;
         self.shown();
     }
 
-    pub fn report_paste_error(&mut self, code: &str) {
+    pub fn report_paste_error(&mut self, code: &str, clipboard_copied: bool) {
         self.report(Self::PASTE);
+        self.clipboard_copied = clipboard_copied;
         self.paste_error_code = match code {
             "clipboard_busy" => Some("clipboard_busy"),
             "clipboard_restore_failed" => Some("clipboard_restore_failed"),
@@ -53,6 +57,10 @@ impl OverlayNotice {
 
     pub fn paste_error_code(&self) -> &'static str {
         self.paste_error_code.unwrap_or("failed")
+    }
+
+    pub fn clipboard_copied(&self) -> bool {
+        self.clipboard_copied
     }
 
     pub fn failure_generation(&self) -> u64 {
@@ -76,6 +84,7 @@ impl OverlayNotice {
         if matches!(state, "recording" | "streaming") {
             self.capture_generation += 1;
             self.capture_ready = false;
+            self.clipboard_copied = false;
         }
         self.shown();
     }
@@ -115,6 +124,7 @@ impl OverlayNotice {
         }
         self.failures = 0;
         self.paste_error_code = None;
+        self.clipboard_copied = false;
         self.shown();
         true
     }
@@ -125,6 +135,7 @@ impl OverlayNotice {
         }
         self.failures &= !Self::PASTE;
         self.paste_error_code = None;
+        self.clipboard_copied = false;
         self.shown();
         true
     }
@@ -154,7 +165,7 @@ mod tests {
     #[test]
     fn paste_reason_survives_playback_notice_and_clears_only_on_current_dismissal() {
         let mut notice = OverlayNotice::new();
-        notice.report_paste_error("clipboard_restore_failed");
+        notice.report_paste_error("clipboard_restore_failed", false);
         let old_generation = notice.failure_generation();
         assert_eq!(notice.paste_error_code(), "clipboard_restore_failed");
         notice.report(OverlayNotice::PLAYBACK);
@@ -167,11 +178,11 @@ mod tests {
     #[test]
     fn paste_notice_never_exposes_arbitrary_error_payload() {
         let mut notice = OverlayNotice::new();
-        notice.report_paste_error("synthetic arbitrary payload");
+        notice.report_paste_error("synthetic arbitrary payload", false);
         assert_eq!(notice.paste_error_code(), "failed");
-        notice.report_paste_error("input_unconfirmed");
+        notice.report_paste_error("input_unconfirmed", false);
         assert_eq!(notice.paste_error_code(), "input_unconfirmed");
-        notice.report_paste_error("clipboard_busy");
+        notice.report_paste_error("clipboard_busy", false);
         assert_eq!(notice.paste_error_code(), "clipboard_busy");
         notice.report(OverlayNotice::PASTE);
         assert_eq!(notice.paste_error_code(), "failed");
@@ -307,7 +318,7 @@ mod tests {
         let mut notice = OverlayNotice::default();
         assert!(!notice.acknowledge_paste_recovery());
 
-        notice.report_paste_error("keys_held");
+        notice.report_paste_error("keys_held", true);
         assert_eq!(notice.failures(), OverlayNotice::PASTE);
         assert!(notice.acknowledge_paste_recovery());
         assert_eq!(notice.failures(), 0);
@@ -315,7 +326,7 @@ mod tests {
         assert!(notice.hide_ticket().is_some());
 
         // Playback or capture-busy faults remain visible when only paste recovered.
-        notice.report_paste_error("clipboard_busy");
+        notice.report_paste_error("clipboard_busy", false);
         notice.report(OverlayNotice::PLAYBACK);
         assert!(notice.acknowledge_paste_recovery());
         assert_eq!(notice.failures(), OverlayNotice::PLAYBACK);

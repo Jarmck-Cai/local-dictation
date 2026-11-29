@@ -1,12 +1,18 @@
 import { useEffect, useId, useState } from "react";
-import { Info } from "lucide-react";
+import { ArrowRight, Info } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useDictationData } from "@/hooks/DictationData";
 import { summarizeUsage } from "@/lib/usageSummary";
 import { Button } from "../ui/Button";
 import { LatestDictationTiming } from "./DictationTiming";
 
-export const UsageOverview = ({ compact = false }: { compact?: boolean }) => {
+export const UsageOverview = ({
+  compact = false,
+  onOpenUsage,
+}: {
+  compact?: boolean;
+  onOpenUsage?: () => void;
+}) => {
   const { t, i18n } = useTranslation();
   const { history, timing } = useDictationData();
   const [, setClock] = useState(0);
@@ -31,6 +37,16 @@ export const UsageOverview = ({ compact = false }: { compact?: boolean }) => {
       <div className="qs-usage-values">
         <div className="qs-period">
           <span>{t("dictation.usage.period")}</span>
+          {onOpenUsage && (
+            <button
+              type="button"
+              className="qs-usage-link"
+              onClick={onOpenUsage}
+            >
+              {t("dictation.usage.open")}
+              <ArrowRight size={12} aria-hidden="true" />
+            </button>
+          )}
           {!compact && <span>{t("dictation.usage.scope")}</span>}
         </div>
         <dl className="qs-stats" aria-busy={loading}>
@@ -95,6 +111,9 @@ export const UsageOverview = ({ compact = false }: { compact?: boolean }) => {
           </div>
         </dl>
       </div>
+      {!compact && !historyFailed && !history.usageLoading && (
+        <UsageTrend daily={summary.daily} />
+      )}
       <div
         id={explanationId}
         hidden={!explaining}
@@ -131,6 +150,38 @@ export const UsageOverview = ({ compact = false }: { compact?: boolean }) => {
     </section>
   );
 };
+
+function UsageTrend({ daily }: { daily: { date: Date; count: number }[] }) {
+  const { t, i18n } = useTranslation();
+  const captionId = useId();
+  const dayLabel = new Intl.DateTimeFormat(i18n.language, { weekday: "short" });
+  const fullDate = new Intl.DateTimeFormat(i18n.language, {
+    dateStyle: "medium",
+  });
+  const max = Math.max(1, ...daily.map(({ count }) => count));
+  return (
+    <figure className="qs-usage-trend" aria-labelledby={captionId}>
+      <figcaption id={captionId}>
+        <h2>{t("dictation.usage.dailyTitle")}</h2>
+        <p>{t("dictation.usage.dailyScope")}</p>
+      </figcaption>
+      <ol>
+        {daily.map(({ date, count }) => (
+          <li key={date.getTime()}>
+            <span>{count.toLocaleString(i18n.language)}</span>
+            <div className="qs-usage-trend-track" aria-hidden="true">
+              <div style={{ height: `${(count / max) * 100}%` }} />
+            </div>
+            <span className="sr-only">{fullDate.format(date)}</span>
+            <span aria-hidden="true" title={fullDate.format(date)}>
+              {dayLabel.format(date)}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </figure>
+  );
+}
 
 export const UsageSettings = () => (
   <div className="qs-page space-y-6">

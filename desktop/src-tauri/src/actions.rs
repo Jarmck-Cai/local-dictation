@@ -36,13 +36,15 @@ struct RecordingErrorEvent {
 #[derive(Clone, serde::Serialize)]
 struct PasteErrorEvent {
     code: &'static str,
+    clipboard_copied: bool,
 }
 
-fn emit_paste_error(app: &AppHandle, error: &str) {
+fn emit_paste_error(app: &AppHandle, error: &str, clipboard_copied: bool) {
     let _ = app.emit(
         "paste-error",
         PasteErrorEvent {
             code: paste_delivery::paste_error_code(error),
+            clipboard_copied,
         },
     );
 }
@@ -734,24 +736,24 @@ impl ShortcutAction for TranscribeAction {
                                             debug!("Input evidence {:?} in {:?}; target insertion is unconfirmed", evidence, paste_time.elapsed());
                                             timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
                                         }
-                                        Err(e) if e == "rdp_input_submitted_copy_failed" => {
+                                        Err(e) if e.code == "rdp_input_submitted_copy_failed" => {
                                             timing.outcome = "unicode_input_submitted_copy_failed".into();
                                             timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
                                             warn!("Unicode input submitted; optional clipboard copy failed; not retrying");
-                                            emit_paste_error(&ah_clone, &e);
+                                            emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
                                         }
-                                        Err(e) if e == "automatic_paste_unconfirmed" || e == "rdp_input_uncertain" => {
+                                        Err(e) if e.code == "automatic_paste_unconfirmed" || e.code == "rdp_input_uncertain" => {
                                             timing.outcome = "paste_unconfirmed".into();
                                             warn!("Automatic input is unconfirmed; not retrying");
-                                            emit_paste_error(&ah_clone, &e);
+                                            emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
                                         }
-                                        Err(e) if e == "automatic_paste_disabled" => {
+                                        Err(e) if e.code == "automatic_paste_disabled" => {
                                             timing.outcome = "paste_skipped".into();
                                         }
                                         Err(e) => {
                                             timing.outcome = "paste_failed".into();
-                                            error!("Failed to paste transcription: {}", e);
-                                            emit_paste_error(&ah_clone, &e);
+                                            error!("Failed to paste transcription: {}", e.code);
+                                            emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
                                         }
                                     }
                                     timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
@@ -764,7 +766,7 @@ impl ShortcutAction for TranscribeAction {
                                     dispatch_failure_timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                                     crate::dictation_metrics::record(&ah, dispatch_failure_timing);
                                     error!("Failed to dispatch automatic paste: {:?}", e);
-                                    emit_paste_error(&ah, &e);
+                                    emit_paste_error(&ah, &e, false);
                                     utils::hide_recording_overlay(&ah);
                                     set_tray_state(&ah, TrayIconState::Idle);
                                 });

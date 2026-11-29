@@ -9,6 +9,12 @@ pub(crate) enum Submission {
     LegacySubmitted,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PasteFailure {
+    pub code: String,
+    pub clipboard_copied: bool,
+}
+
 /// Public event codes are a static whitelist; internal errors may contain details.
 pub fn paste_error_code(error: &str) -> &'static str {
     match error {
