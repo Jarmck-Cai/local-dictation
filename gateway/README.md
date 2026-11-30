@@ -70,3 +70,8 @@ cargo zigbuild --manifest-path gateway/Cargo.toml --release --target aarch64-unk
 - `Caddyfile.example` / `nginx-dictation-gateway.conf`：HTTPS / 本地反向代理配置示例（亦支持直接挂载 Cloudflare Zero Trust Tunnel `http://127.0.0.1:8787`）
 - `gateway.env.example`：服务端环境变量模板
 - `deploy-oracle-vps.ps1` 在首次安装时读取本机 `.env.local`，通过 SSH 标准输入写入远端的 `gateway.env`（`0600`）。检测到现有环境文件时，仅替换二进制并重启服务，沿用原环境文件、服务单元和 SQLite 数据库。已有环境文件可以继续使用，0.3.0 忽略旧整理提供方的变量。
+
+### 验收后的保留规则
+
+- 测试验收通过后，停用独立测试实例，清理测试程序、临时数据库、上传样本和测试配置副本，只保留验收结果和程序校验值。为排查故障需要保留测试材料时，记录用途和清理日期。
+- 生产验收通过后，核对回滚程序和配置的校验值以及 SQLite 快照的完整性，保留最近两份可用的生产回滚备份。清理范围限于已核对的备份和测试归档目录。
