@@ -1,6 +1,7 @@
 //! Lightweight stateless-audio dictation and SQLite vocabulary sync gateway.
 
 pub mod auth;
+pub mod batch_asr;
 pub mod policy;
 mod realtime;
 pub mod upstream;
@@ -38,6 +39,7 @@ pub struct GatewayConfig {
     pub openai_asr_model: String,
     pub openai_realtime_asr_model: Option<String>,
     pub openai_cleanup_model: Option<String>,
+    pub batch_asr: Option<batch_asr::BatchAsrConfig>,
     pub max_audio_bytes: usize,
     pub asr_timeout_ms: u64,
     pub cleanup_timeout_ms: u64,
@@ -92,7 +94,7 @@ impl GatewayConfig {
             .map(|v| v.clamp(1_000, 30_000))
             .unwrap_or(DEFAULT_CLEANUP_TIMEOUT_MS);
 
-        Ok(Self {
+        let config = Self {
             bind_addr,
             db_path,
             tokens,
@@ -101,14 +103,31 @@ impl GatewayConfig {
             openai_asr_model,
             openai_realtime_asr_model,
             openai_cleanup_model,
+            batch_asr: batch_asr::BatchAsrConfig::from_env()?,
             max_audio_bytes,
             asr_timeout_ms,
             cleanup_timeout_ms,
-        })
+        };
+        if let Some(batch_asr) = &config.batch_asr {
+            batch_asr.validate_openai(&config)?;
+        }
+        Ok(config)
     }
 
     pub fn cleanup_configured(&self) -> bool {
         self.openai_api_key.is_some() && self.openai_cleanup_model.is_some()
+    }
+
+    pub fn batch_asr_configured(&self) -> bool {
+        self.batch_asr.is_some() || self.openai_api_key.is_some()
+    }
+
+    pub fn batch_asr_model(&self) -> &str {
+        if self.batch_asr.is_some() {
+            batch_asr::CLOUDFLARE_MODEL
+        } else {
+            &self.openai_asr_model
+        }
     }
 }
 
@@ -238,10 +257,10 @@ async fn handle_status(
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
         device_id: device_id.to_string(),
-        asr_ready: state.config.openai_api_key.is_some(),
+        asr_ready: state.config.batch_asr_configured(),
         cleanup_ready: false,
         cleanup_configured: state.config.cleanup_configured(),
-        asr_model: state.config.openai_asr_model.clone(),
+        asr_model: state.config.batch_asr_model().to_owned(),
         realtime_asr_model: state.config.openai_realtime_asr_model.clone(),
         cleanup_model: String::new(),
         vocabulary_revision,
@@ -343,10 +362,12 @@ async fn handle_dictate(
     mut multipart: Multipart,
 ) -> Result<Json<DictateResponse>, ApiError> {
     let device_id = authenticate(&state, &headers)?.to_string();
-    let openai_key = state.config.openai_api_key.as_ref().ok_or(ApiError {
-        status: StatusCode::SERVICE_UNAVAILABLE,
-        code: "asr_not_configured",
-    })?;
+    if !state.config.batch_asr_configured() {
+        return Err(ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "asr_not_configured",
+        });
+    }
 
     let mut audio_bytes: Option<Vec<u8>> = None;
     let mut upload_name: Option<String> = None;
@@ -460,37 +481,29 @@ async fn handle_dictate(
 
     let context = DictateContext::new(&state, device_id, meta);
 
-    // Step 1: Pure in-memory OpenAI ASR (`audio_payload` is consumed and dropped right here).
     let asr_started = Instant::now();
-    let raw_text = upstream::transcribe_openai(
-        &state.http,
-        upstream::OpenAiAsrRequest {
-            base_url: &state.config.openai_base_url,
-            api_key: openai_key,
-            model: &state.config.openai_asr_model,
-            audio: audio_payload,
-            language: context.meta.language.as_deref(),
-            prompt_terms: &context.prompt_terms,
-            timeout_ms: state.config.asr_timeout_ms,
-        },
-    )
-    .await
-    .map_err(|code| {
-        log::warn!(
-            "dictate_asr_failed device={} audio_bytes={} reason={}",
-            context.device_id,
-            audio_len,
-            code
-        );
-        ApiError {
-            status: StatusCode::BAD_GATEWAY,
-            code,
-        }
-    })?;
+    let (raw_text, provider) = batch_asr::transcribe(&state, &context, audio_payload)
+        .await
+        .map_err(|code| {
+            log::warn!(
+                "dictate_asr_failed device={} audio_bytes={} reason={}",
+                context.device_id,
+                audio_len,
+                code
+            );
+            ApiError {
+                status: if code == "asr_routed_pcm_wav_required" {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                code,
+            }
+        })?;
     let asr_ms = asr_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
     log::info!(
-        "dictate_ok device={} audio_bytes={} asr_ms={}",
+        "dictate_ok device={} audio_bytes={} asr_ms={} provider={provider}",
         context.device_id,
         audio_len,
         asr_ms

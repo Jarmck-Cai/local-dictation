@@ -5,6 +5,7 @@
 
 use crate::auth::SecretString;
 use crate::policy;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::header::HeaderValue;
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
@@ -217,7 +218,81 @@ pub async fn transcribe_openai(
             }
         })?;
 
+    read_transcription(&mut response, false).await
+}
+
+pub(crate) async fn transcribe_cloudflare(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: &SecretString,
+    audio: &AudioPayload,
+    language: Option<&str>,
+    terms: &[String],
+    timeout: Duration,
+) -> Result<String, &'static str> {
+    let mut body = json!({ "audio": STANDARD.encode(&audio.bytes) });
+    if let Some(language) = normalize_iso639_1(language) {
+        body["language"] = json!(language);
+    }
+    if let Some(prompt) = bounded_glossary_prompt(terms) {
+        body["initial_prompt"] = json!(prompt);
+    }
+    let mut response = client
+        .post(endpoint)
+        .header(reqwest::header::AUTHORIZATION, openai_authorization(token)?)
+        .json(&body)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(asr_request_error)?;
+    read_transcription(&mut response, true).await
+}
+
+pub(crate) async fn transcribe_deepseek(
+    client: &reqwest::Client,
+    token: &SecretString,
+    audio: AudioPayload,
+    timeout: Duration,
+) -> Result<String, &'static str> {
+    if audio.bytes.len() > 8 * 1024 * 1024 {
+        return Err("asr_deepseek_audio_too_large");
+    }
+    let part = Part::bytes(audio.bytes)
+        .file_name(audio.file_name)
+        .mime_str(audio.mime_type)
+        .map_err(|_| "asr_multipart_invalid")?;
+    let mut response = client
+        .post("https://api.deepseek.com/v1/tools/asr")
+        .header(reqwest::header::AUTHORIZATION, openai_authorization(token)?)
+        .multipart(Form::new().part("file", part))
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(asr_request_error)?;
+    read_transcription(&mut response, false).await
+}
+
+fn asr_request_error(err: reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "asr_timeout"
+    } else {
+        "asr_request_failed"
+    }
+}
+
+async fn read_transcription(
+    response: &mut reqwest::Response,
+    cloudflare: bool,
+) -> Result<String, &'static str> {
     if !response.status().is_success() {
+        if cloudflare && response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let daily_limit = read_bounded_body(response, "asr_timeout", "asr_request_failed")
+                .await
+                .is_ok_and(|body| cloudflare_daily_limit(&body));
+            if daily_limit {
+                return Err("asr_cloudflare_daily_limit");
+            }
+        }
         return Err(match response.status().as_u16() {
             401 | 403 => "asr_upstream_unauthorized",
             429 => "asr_upstream_rate_limited",
@@ -226,8 +301,32 @@ pub async fn transcribe_openai(
         });
     }
 
-    let bytes = read_bounded_body(&mut response, "asr_timeout", "asr_request_failed").await?;
-    let body: Value = serde_json::from_slice(&bytes).map_err(|_| "asr_invalid_response")?;
+    let bytes = read_bounded_body(response, "asr_timeout", "asr_request_failed").await?;
+    transcription_text(&bytes, cloudflare)
+}
+
+fn cloudflare_daily_limit(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .is_some_and(|body| {
+            body["errors"].as_array().is_some_and(|errors| {
+                errors
+                    .iter()
+                    .any(|error| error["code"].as_u64() == Some(3036))
+            })
+        })
+}
+
+fn transcription_text(bytes: &[u8], cloudflare: bool) -> Result<String, &'static str> {
+    let body: Value = serde_json::from_slice(bytes).map_err(|_| "asr_invalid_response")?;
+    let body = if cloudflare {
+        if body.get("success").and_then(Value::as_bool) != Some(true) {
+            return Err("asr_upstream_error");
+        }
+        body.get("result").ok_or("asr_invalid_response")?
+    } else {
+        &body
+    };
     let text = body
         .get("text")
         .and_then(Value::as_str)
@@ -404,4 +503,21 @@ async fn read_bounded_body(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod asr_tests {
+    use super::*;
+
+    #[test]
+    fn parses_transcript_envelopes_and_distinguishes_cloudflare_rate_limits() {
+        let cloudflare = br#"{"success":true,"result":{"text":" alpha 123 "}}"#;
+        let regular = br#"{"text":" alpha 123 ","duration_ms":9280}"#;
+        assert_eq!(transcription_text(cloudflare, true).unwrap(), "alpha 123");
+        assert_eq!(transcription_text(regular, false).unwrap(), "alpha 123");
+        assert!(transcription_text(regular, true).is_err());
+        assert!(cloudflare_daily_limit(br#"{"errors":[{"code":3036}]}"#));
+        assert!(!cloudflare_daily_limit(br#"{"errors":[{"code":3040}]}"#));
+        assert!(!cloudflare_daily_limit(b"plain HTTP error"));
+    }
 }

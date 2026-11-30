@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS gateway_vocabulary (
 );
 CREATE INDEX IF NOT EXISTS idx_gateway_vocab_revision ON gateway_vocabulary(revision);
 CREATE INDEX IF NOT EXISTS idx_gateway_vocab_active ON gateway_vocabulary(enabled, kind, count DESC);
+
+CREATE TABLE IF NOT EXISTS gateway_asr_usage (
+    provider TEXT PRIMARY KEY,
+    period INTEGER NOT NULL,
+    used INTEGER NOT NULL CHECK (used >= 0)
+);
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +162,52 @@ impl VocabularyStore {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub(crate) fn reserve_asr_usage(
+        &self,
+        provider: &str,
+        period: i64,
+        units: i64,
+        limit: i64,
+    ) -> Result<bool, &'static str> {
+        if units <= 0 || units > limit {
+            return Ok(false);
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "asr_usage_store_unavailable")?;
+        let changed = conn
+            .execute(
+                "INSERT INTO gateway_asr_usage(provider, period, used) VALUES (?1, ?2, ?3)
+             ON CONFLICT(provider) DO UPDATE SET period=excluded.period,
+             used=CASE WHEN gateway_asr_usage.period = excluded.period
+                       THEN gateway_asr_usage.used + excluded.used ELSE excluded.used END
+             WHERE gateway_asr_usage.period < excluded.period
+                OR (gateway_asr_usage.period = excluded.period AND gateway_asr_usage.used <= ?4)",
+                params![provider, period, units, limit - units],
+            )
+            .map_err(|_| "asr_usage_store_unavailable")?;
+        Ok(changed != 0)
+    }
+
+    pub(crate) fn exhaust_asr_quota(
+        &self,
+        provider: &str,
+        period: i64,
+        limit: i64,
+    ) -> Result<(), &'static str> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "asr_usage_store_unavailable")?;
+        conn.execute(
+            "UPDATE gateway_asr_usage SET used = MAX(used, ?3) WHERE provider = ?1 AND period = ?2",
+            params![provider, period, limit],
+        )
+        .map_err(|_| "asr_usage_store_unavailable")?;
+        Ok(())
     }
 
     pub fn summary(&self) -> Result<(i64, u32), &'static str> {

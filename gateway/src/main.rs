@@ -23,9 +23,9 @@ async fn main() {
 
     let bind_addr = config.bind_addr.clone();
     let device_count = config.tokens.device_count();
-    let asr_ready = config.openai_api_key.is_some();
+    let asr_ready = config.batch_asr_configured();
     let cleanup_configured = config.cleanup_configured();
-    let asr_model = config.openai_asr_model.clone();
+    let asr_model = config.batch_asr_model().to_owned();
     let cleanup_model = config.openai_cleanup_model.clone().unwrap_or_default();
 
     let vocab = match VocabularyStore::open(&config.db_path) {

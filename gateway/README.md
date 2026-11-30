@@ -31,6 +31,14 @@
 
 向 `/v1/dictate` 上传音频时，客户端设置 `cleanup_enabled: false`，以兼容旧版网关。网关 0.3.0 的该接口只识别。用户明确选择云端整理后，可将识别结果 POST 至 `/v1/cleanup`，JSON 字段为 `raw_text`、`strength`、`natural_paragraphs` 和 `hint_terms`。`raw_text` 最大 64 KiB，请求体最大 256 KiB。整理关闭时返回原文及 `cleanup_not_configured`。要停用服务器的整理功能，可将 `OPENAI_CLEANUP_MODEL` 设为空值。
 
+### 可选整段回退
+
+默认整段路径继续使用 OpenAI。设置 `GATEWAY_BATCH_ASR_MODE=cloudflare_first` 后，`/v1/dictate` 接收 Windows 的 16 kHz 单声道 PCM16 WAV，依次尝试 Cloudflare Whisper Large V3 Turbo、预算内的 OpenAI `gpt-transcribe` 和 DeepSeek ASR。遇到额度不足或上游失败时尝试下一家。每家至多调用一次，三家共用不超过 11 秒的网关 ASR 时间预算。原实时接口及文字整理独立工作。
+
+- 用测试实例和独立 SQLite 数据库启用此模式，填写本机私有服务配置中的 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`、`OPENAI_API_KEY` 和 `DEEPSEEK_API_KEY`。测试 Windows 整段路径时在该实例显式设置 `OPENAI_REALTIME_ASR_MODEL=`。
+- 使用 Cloudflare Workers Free 计划。网关按每次音频时长向上取整为秒，默认每天预留至多 12,000 秒（200 分钟），UTC 零点刷新。收到 Cloudflare 每日免费额度耗尽的错误码后，当天后续请求直接跳过该线路。此计数只覆盖使用同一网关数据库的流量。账户有其他 Workers AI 用量时，可用 `GATEWAY_CLOUDFLARE_DAILY_SECONDS` 下调本线路限额。 [Cloudflare 计费](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+- OpenAI 整段回退默认累计预留最多 5,000 美分（50 美元），以 `gpt-transcribe` 每分钟 0.0045 美元计算，只覆盖这条回退线路。保留 SQLite 数据库即可跨重启继续计数，无定期重置。请求发出前预留费用；网络失败时也保留已预留金额，因为上游可能已经开始处理。`GATEWAY_OPENAI_BATCH_BUDGET_CENTS=0` 可跳过 OpenAI，用于验证 DeepSeek。DeepSeek 按服务方价格收费。 [OpenAI 计费](https://platform.openai.com/pricing/) [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/)
+
 ## 本机测试与跨架构静态编译
 
 编译与测试建议将 `CARGO_TARGET_DIR`、`TEMP`、`TMP` 指向大容量磁盘目录：

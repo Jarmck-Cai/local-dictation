@@ -332,6 +332,7 @@ async fn spawn_gateway_with_cleanup_model(
         openai_asr_model: asr_model.to_string(),
         openai_realtime_asr_model: Some("gpt-live-transcribe".into()),
         openai_cleanup_model: cleanup_model.map(str::to_owned),
+        batch_asr: None,
         max_audio_bytes: 1024 * 1024,
         asr_timeout_ms: 5_000,
         cleanup_timeout_ms,
