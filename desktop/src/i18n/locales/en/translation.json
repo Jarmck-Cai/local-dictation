@@ -803,29 +803,20 @@
       "mode": "Text cleanup mode",
       "options": "Cleanup options",
       "modes": {
-        "claude": "Claude",
-        "local": "Local model",
-        "off": "Off"
+        "local": "Local cleanup",
+        "off": "Off",
+        "cloud": "Cloud cleanup"
       },
       "hints": {
-        "claude": "Claude cleans up transcripts using relevant vocabulary hints.",
         "local": "Connects to a compatible service on this computer. Failures keep the original text and do not switch to the cloud.",
-        "off": "Uses the speech recognition result directly."
+        "off": "Uses the speech recognition result directly.",
+        "cloud": "Cleans up the final transcript through your configured gateway. Keeps the transcript if the gateway is unavailable."
       },
       "fallback": "If cleanup is slow or fails, the transcript with confirmed vocabulary is used.",
       "saved": "Cleanup settings saved",
       "saveFailed": "Settings were not saved. Check the local address and model name, then retry.",
       "loadFailed": "Cleanup settings could not be read.",
       "save": "Save settings",
-      "keyLabel": "Claude API key",
-      "keyPlaceholder": "Enter a new key (never shown after saving)",
-      "keyConfigured": "Claude key configured (never displayed)",
-      "keyMissing": "No Claude key configured. The original transcript will be used.",
-      "saveKey": "Save key",
-      "removeKey": "Remove key",
-      "keySaved": "Key saved in Windows secure storage",
-      "keyRemoved": "Claude key removed",
-      "keyFailed": "The key operation did not finish. Please retry.",
       "localAddress": "Local cleanup address",
       "localAddressPlaceholder": "http://127.0.0.1:11434/v1",
       "localModel": "Model name",
@@ -982,7 +973,9 @@
         "gateway_unauthorized": "Cloud gateway token rejected; local fallback used",
         "gateway_upstream_error": "Cloud gateway upstream unavailable; local fallback used",
         "gateway_http_error": "Cloud gateway error; local fallback used",
-        "cleanup_not_configured": "Gateway cleanup not configured; raw transcript used"
+        "cleanup_not_configured": "Gateway cleanup not configured; raw transcript used",
+        "gateway_cleanup_unavailable": "Cloud cleanup unavailable, transcript kept",
+        "gateway_cleanup_rejected": "Cloud cleanup rejected, transcript kept"
       },
       "cleanupFallback": "Cleanup fallback: {{reason}}",
       "cleanupFallbackUnknown": "Cleanup did not finish; local transcript retained",
@@ -1090,28 +1083,27 @@
       "cloudRecognition": "Cloud recognition",
       "localRecognition": "Local recognition",
       "modeUnavailable": "Cleanup status unavailable",
-      "cloudPaused": "Claude cleanup paused",
+      "cloudPaused": "Cloud cleanup paused",
       "shortcut": "Hold {{shortcut}} to speak",
       "shortcutWithKey": "Hold <keycap>{{shortcut}}</keycap> to speak",
       "dataHelp": "View data handling for the current mode",
       "dataTitle": "How this mode handles data",
       "audioLocal": "Audio is recognized locally and is not uploaded.",
-      "audioCloudGateway": "Audio is streamed in memory to your self-hosted gateway (zero gateway disk writes); if offline, local SenseVoiceSmall runs on demand.",
+      "audioCloudGateway": "Cloud recognition forwards audio through the gateway over an encrypted connection. Audio is not stored on the gateway, and local recognition is available as a fallback.",
       "dataModes": {
-        "claude": "When Claude cleanup is enabled, transcript text and relevant vocabulary hints are sent to Claude.",
         "local": "Transcript text is sent to the configured local compatible service. Failure does not switch to cloud cleanup.",
-        "off": "Cleanup is off. Local recognition and confirmed vocabulary are used directly.",
-        "cloudGateway": "Your gateway holds upstream API keys centrally and syncs technical vocabulary across devices without storing upstream keys on this PC."
+        "off": "Cleanup is off. The transcript is used directly with confirmed vocabulary.",
+        "cloud": "Cloud cleanup sends the final transcript and relevant vocabulary hints to the gateway."
       }
     },
     "cloudGateway": {
       "title": "Cloud connection",
-      "description": "Cloud dictation sends audio to your self-hosted gateway and transcription provider. A compatible gateway begins transcribing while you speak. If cloud recognition is unavailable, the app can use local SenseVoiceSmall.",
+      "description": "With cloud recognition enabled, dictation audio is sent to the gateway and recognition service. A compatible gateway can transcribe as you speak.",
       "loadFailed": "Could not load cloud gateway settings.",
       "modeLabel": "Recognition mode",
       "modes": {
         "cloud_first": "Cloud first",
-        "local_only": "Local only"
+        "local_only": "Local recognition"
       },
       "banners": {
         "cloudActive": "Cloud recognition is active with local fallback.",
@@ -1161,7 +1153,8 @@
         "gateway_timeout": "Gateway connection timed out.",
         "gateway_unreachable": "Could not reach the gateway address.",
         "generic": "Gateway operation did not finish. Check your settings and retry."
-      }
+      },
+      "available": "Ready"
     },
     "autoPaste": {
       "blockedAndCopied": {

@@ -7,7 +7,6 @@ use security_framework::passwords::{
 const SERVICE: &str = "com.localdictation.desktop";
 const ITEM_NOT_FOUND: i32 = -25300;
 
-pub(crate) const CLAUDE: &str = "claude-api-key";
 pub(crate) const GATEWAY: &str = "gateway-device-token";
 
 pub(crate) fn load(account: &str) -> Result<Option<SecretBytes>, ()> {

@@ -83,7 +83,7 @@ async fn sends_audio_during_capture_and_drains_tail_before_finish() {
         .send(AudioCommand::Audio(vec![0.75; 320]))
         .await
         .unwrap();
-    send_audio.send(AudioCommand::Finish).await.unwrap();
+    send_audio.send(AudioCommand::Finish(None)).await.unwrap();
     let reply = timeout(WAIT, client).await.unwrap().unwrap().unwrap();
     assert_eq!(reply.raw_text, "最终稿");
     timeout(WAIT, server).await.unwrap().unwrap();
@@ -195,7 +195,73 @@ async fn silent_gateway_is_disconnected_at_live_finalization_deadline() {
     );
     route.feed(&[0.3; 2_048]);
     timeout(WAIT, audio_seen).await.unwrap().unwrap();
-    let result = recording.finish(Duration::from_millis(500)).await;
+    let result = recording.finish(Duration::from_millis(500), None).await;
     assert_eq!(result.err(), Some("gateway_stream_timeout"));
     timeout(WAIT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn only_a_supported_unpaused_finish_can_request_cleanup() {
+    for (supported, paused_before, expected) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (finished, finish_received) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            assert_eq!(
+                ws.next().await.unwrap().unwrap(),
+                Message::Text(r#"{"cleanup_enabled":false}"#.into())
+            );
+            let ready = if supported {
+                r#"{"type":"ready","cleanup_v1":true}"#
+            } else {
+                r#"{"type":"ready"}"#
+            };
+            ws.send(Message::Text(ready.into())).await.unwrap();
+            let finish = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let control: serde_json::Value = serde_json::from_str(&finish).unwrap();
+            assert_eq!(control["type"], "finish");
+            assert_eq!(control["cleanup_v1"].as_bool().unwrap_or(false), expected);
+            finished.send(()).unwrap();
+            if expected {
+                assert_eq!(
+                    ws.next().await.unwrap().unwrap(),
+                    Message::Text(r#"{"type":"skip_cleanup"}"#.into())
+                );
+            }
+            ws.send(Message::Text(r#"{"raw_text":"原文","formatted_text":"原文","cleanup_applied":false,"asr_ms":1,"cleanup_ms":0}"#.into())).await.unwrap();
+        });
+        let (abort, cancellation) = futures_util::future::AbortHandle::new_pair();
+        let sent = Arc::new(AtomicBool::new(false));
+        if paused_before {
+            abort.abort();
+        }
+        let route = Arc::new(AudioRoute::default());
+        let recording = Recording::start(
+            route,
+            format!("http://{address}"),
+            HeaderValue::from_static("Bearer sample-device-token"),
+            || Ok(r#"{"cleanup_enabled":false}"#.into()),
+        );
+        let client = tokio::spawn(recording.finish(
+            WAIT,
+            Some(CleanupRequest {
+                cancellation,
+                sent: Arc::clone(&sent),
+            }),
+        ));
+        timeout(WAIT, finish_received).await.unwrap().unwrap();
+        if expected {
+            abort.abort();
+        }
+        let response = timeout(WAIT, client).await.unwrap().unwrap().unwrap();
+        assert_eq!(response.raw_text, "原文");
+        assert_eq!(sent.load(Ordering::Acquire), expected);
+        timeout(WAIT, server).await.unwrap().unwrap();
+    }
 }

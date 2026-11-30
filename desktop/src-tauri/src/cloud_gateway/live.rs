@@ -1,7 +1,10 @@
 //! Live dictation audio is routed independently from the local recognizer.
 use super::{WireDictateResponse, CONNECT_TIMEOUT_MS};
 use crate::audio_toolkit::audio::FrameResampler;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{
+    future::{AbortRegistration, Abortable},
+    SinkExt, StreamExt,
+};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +26,12 @@ const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 enum AudioCommand {
     Audio(Vec<f32>),
-    Finish,
+    Finish(Option<CleanupRequest>),
+}
+
+pub(super) struct CleanupRequest {
+    pub cancellation: AbortRegistration,
+    pub sent: Arc<AtomicBool>,
 }
 
 struct AudioInput {
@@ -103,13 +111,14 @@ impl Recording {
     pub(super) async fn finish(
         mut self,
         budget: Duration,
+        cleanup: Option<CleanupRequest>,
     ) -> Result<WireDictateResponse, &'static str> {
         // stop_recording has already flushed its final callback. Removing the
         // route now guarantees Finish follows every frame on the same queue.
         let sender = self.route.take(&self.id);
         timeout(budget, async {
             if let Some(sender) = sender {
-                let _ = sender.send(AudioCommand::Finish).await;
+                let _ = sender.send(AudioCommand::Finish(cleanup)).await;
             }
             (&mut self.worker)
                 .await
@@ -137,7 +146,10 @@ enum Reply {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Notice {
-    Ready,
+    Ready {
+        #[serde(default)]
+        cleanup_v1: bool,
+    },
     Partial,
     Error,
 }
@@ -179,32 +191,55 @@ async fn exchange(
     send(&mut socket, Message::Text(metadata.into())).await?;
     let mut resampler = FrameResampler::new(16_000, 24_000, AUDIO_FRAME_DURATION);
     let mut finished = false;
+    let mut ready = None;
+    let mut pending_finish = None::<Option<CleanupRequest>>;
+    let mut stop_cleanup: Option<Abortable<std::future::Pending<()>>> = None;
     loop {
+        // An opted-in recording waits for the readiness frame already sent by
+        // the gateway. Off/local captures can commit without this check.
+        if let Some(cleanup) =
+            pending_finish.take_if(|request| request.is_none() || ready.is_some())
+        {
+            let cleanup = cleanup.filter(|request| {
+                ready == Some(true) && !request.cancellation.handle().is_aborted()
+            });
+            let finish = if let Some(request) = cleanup {
+                request.sent.store(true, Ordering::Release);
+                stop_cleanup = Some(Abortable::new(std::future::pending(), request.cancellation));
+                r#"{"type":"finish","cleanup_v1":true}"#
+            } else {
+                r#"{"type":"finish"}"#
+            };
+            send(&mut socket, Message::Text(finish.into())).await?;
+            finished = true;
+        }
         tokio::select! {
-            command = audio.recv(), if !finished => {
+            command = audio.recv(), if !finished && pending_finish.is_none() => {
                 let mut frames = Vec::new();
                 match command {
                     Some(AudioCommand::Audio(samples)) => {
                         resampler.push(&samples, |frame| frames.push(pcm16(frame)));
                     }
-                    Some(AudioCommand::Finish) => {
+                    Some(AudioCommand::Finish(cleanup)) => {
                         resampler.finish(|frame| frames.push(pcm16(frame)));
-                        finished = true;
+                        pending_finish = Some(cleanup);
                     }
                     None => return Err("gateway_stream_audio_interrupted"),
                 }
                 for frame in frames {
                     send(&mut socket, frame).await?;
                 }
-                if finished {
-                    send(&mut socket, Message::Text(r#"{"type":"finish"}"#.into())).await?;
-                }
+            }
+            _ = async { if let Some(signal) = &mut stop_cleanup { let _ = signal.await; } }, if stop_cleanup.is_some() => {
+                stop_cleanup = None;
+                send(&mut socket, Message::Text(r#"{"type":"skip_cleanup"}"#.into())).await?;
             }
             message = socket.next() => {
                 match message {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str(&text).map_err(|_| "gateway_invalid_response")? {
-                            Reply::Notice(Notice::Ready | Notice::Partial) => {}
+                            Reply::Notice(Notice::Ready { cleanup_v1 }) => { ready.get_or_insert(cleanup_v1); }
+                            Reply::Notice(Notice::Partial) => {}
                             Reply::Notice(Notice::Error) => return Err("gateway_stream_error"),
                             Reply::Final(result) if finished => return Ok(result),
                             Reply::Final(_) => return Err("gateway_stream_unexpected_final"),

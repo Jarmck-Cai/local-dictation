@@ -164,9 +164,21 @@ pub async fn review_vocabulary_candidate(
     id: i64,
     accept: bool,
 ) -> Result<VocabularyView, String> {
+    let sync_app = app.clone();
     command(
         app,
-        move |connection| store::review(connection, id, accept),
+        move |connection| {
+            store::review(connection, id, accept)?;
+            if accept {
+                let term = vocabulary_term_for_intent(
+                    connection,
+                    "SELECT term FROM vocabulary_candidates WHERE id=?1",
+                    id,
+                )?;
+                crate::cloud_gateway::note_vocabulary_enable(&sync_app, &term, true);
+            }
+            Ok(())
+        },
         true,
     )
     .await
@@ -175,9 +187,19 @@ pub async fn review_vocabulary_candidate(
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_learned_term(app: AppHandle, id: i64) -> Result<VocabularyView, String> {
+    let sync_app = app.clone();
     command(
         app,
-        move |connection| store::delete_term(connection, id),
+        move |connection| {
+            let term = vocabulary_term_for_intent(
+                connection,
+                "SELECT term FROM vocabulary_terms WHERE id=?1",
+                id,
+            )?;
+            store::delete_term(connection, id)?;
+            crate::cloud_gateway::note_vocabulary_enable(&sync_app, &term, false);
+            Ok(())
+        },
         true,
     )
     .await
@@ -207,9 +229,19 @@ pub async fn set_learned_term_enabled(
     id: i64,
     enabled: bool,
 ) -> Result<VocabularyView, String> {
+    let sync_app = app.clone();
     command(
         app,
-        move |connection| store::set_enabled(connection, id, enabled),
+        move |connection| {
+            store::set_enabled(connection, id, enabled)?;
+            let term = vocabulary_term_for_intent(
+                connection,
+                "SELECT term FROM vocabulary_terms WHERE id=?1",
+                id,
+            )?;
+            crate::cloud_gateway::note_vocabulary_enable(&sync_app, &term, enabled);
+            Ok(())
+        },
         true,
     )
     .await
@@ -344,10 +376,32 @@ pub async fn set_collected_term_deleted(
     id: i64,
     deleted: bool,
 ) -> Result<(), String> {
-    collected_mutation(app, move |db| collected_store::set_deleted(db, id, deleted)).await
+    let sync_app = app.clone();
+    collected_mutation(app, move |db| {
+        collected_store::set_deleted(db, id, deleted)?;
+        let term =
+            vocabulary_term_for_intent(db, "SELECT term FROM collected_terms WHERE id=?1", id)?;
+        crate::cloud_gateway::note_vocabulary_enable(&sync_app, &term, !deleted);
+        Ok(())
+    })
+    .await
+}
+
+fn vocabulary_term_for_intent(
+    connection: &Connection,
+    sql: &str,
+    id: i64,
+) -> store::Result<String> {
+    connection
+        .query_row(sql, [id], |row| row.get(0))
+        .map_err(|err| match err {
+            rusqlite::Error::QueryReturnedNoRows => "vocabulary_term_missing",
+            _ => "vocabulary_storage_unavailable",
+        })
 }
 
 fn confirmed_rules(app: &AppHandle) -> Vec<core::Rule> {
+    let disabled = crate::cloud_gateway::disabled_vocabulary_terms(app);
     with_connection(app, |connection| {
         let transaction = connection
             .transaction()
@@ -355,6 +409,7 @@ fn confirmed_rules(app: &AppHandle) -> Vec<core::Rule> {
         let rules = store::active_terms(&transaction)?
             .into_iter()
             .map(|term| term.rule)
+            .filter(|rule| !disabled.contains(&rule.term.to_lowercase()))
             .collect();
         transaction
             .commit()
@@ -393,24 +448,32 @@ pub(crate) struct LocalSyncVocabularySnapshot {
 }
 
 pub(crate) fn export_sync_snapshot(app: &AppHandle) -> Result<LocalSyncVocabularySnapshot, String> {
-    with_connection(app, |conn| {
-        let confirmed = store::terms(conn)?
-            .into_iter()
-            .map(|entry| VocabularyTerm {
-                id: entry.id,
-                term: entry.rule.term,
-                aliases: entry.rule.aliases,
-                context: entry.rule.context,
-                enabled: entry.enabled,
-            })
-            .collect();
+    with_connection(app, sync_snapshot)
+}
 
-        let mut liked_terms = Vec::new();
-        let mut frequent_tech_terms = Vec::new();
-        let mut deleted_terms = Vec::new();
+fn sync_snapshot(conn: &mut Connection) -> store::Result<LocalSyncVocabularySnapshot> {
+    let transaction = conn
+        .transaction()
+        .map_err(|_| "vocabulary_storage_unavailable")?;
+    let confirmed = store::terms(&transaction)?
+        .into_iter()
+        .map(|entry| VocabularyTerm {
+            id: entry.id,
+            term: entry.rule.term,
+            aliases: entry.rule.aliases,
+            context: entry.rule.context,
+            enabled: entry.enabled,
+        })
+        .collect();
 
-        if let Ok(mut stmt) = conn.prepare(
-            "WITH counts AS (
+    let mut liked_terms = Vec::new();
+    let mut frequent_tech_terms = Vec::new();
+    let mut deleted_terms = Vec::new();
+
+    {
+        let mut stmt = transaction
+            .prepare(
+                "WITH counts AS (
                  SELECT term_id, COUNT(*) AS record_count
                  FROM collected_term_observations
                  GROUP BY term_id
@@ -420,33 +483,39 @@ pub(crate) fn export_sync_snapshot(app: &AppHandle) -> Result<LocalSyncVocabular
              LEFT JOIN counts c ON c.term_id = t.id
              ORDER BY cnt DESC, t.id DESC
              LIMIT 600",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
+            )
+            .map_err(|_| "vocabulary_storage_unavailable")?;
+        let rows = stmt
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?.clamp(0, i64::from(u32::MAX)) as u32,
                     r.get::<_, bool>(2)?,
                     r.get::<_, bool>(3)?,
                 ))
-            }) {
-                for (term, count, liked, deleted) in rows.flatten() {
-                    if deleted {
-                        deleted_terms.push(term);
-                    } else if liked {
-                        liked_terms.push((term, count.max(1)));
-                    } else if count >= 2 && term.chars().any(|c| c.is_ascii_alphabetic()) {
-                        frequent_tech_terms.push((term, count));
-                    }
-                }
+            })
+            .map_err(|_| "vocabulary_storage_unavailable")?;
+        for row in rows {
+            let (term, count, liked, deleted) =
+                row.map_err(|_| "vocabulary_storage_unavailable")?;
+            if deleted {
+                deleted_terms.push(term);
+            } else if liked {
+                liked_terms.push((term, count.max(1)));
+            } else if count >= 2 && term.chars().any(|c| c.is_ascii_alphabetic()) {
+                frequent_tech_terms.push((term, count));
             }
         }
+    }
+    transaction
+        .commit()
+        .map_err(|_| "vocabulary_storage_unavailable")?;
 
-        Ok(LocalSyncVocabularySnapshot {
-            confirmed,
-            liked_terms,
-            frequent_tech_terms,
-            deleted_terms,
-        })
+    Ok(LocalSyncVocabularySnapshot {
+        confirmed,
+        liked_terms,
+        frequent_tech_terms,
+        deleted_terms,
     })
 }
 
@@ -464,4 +533,33 @@ pub(crate) fn active_hint_terms(app: &AppHandle, max_terms: usize) -> Vec<String
         }
     }
     out
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+
+    #[test]
+    fn a_collected_storage_failure_cannot_publish_a_partial_snapshot() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE transcription_history (id INTEGER PRIMARY KEY, transcription_text TEXT, post_processed_text TEXT, timestamp INTEGER);")
+            .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(MANAGEMENT_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO vocabulary_terms (term) VALUES ('ConfirmedWord')",
+            [],
+        )
+        .unwrap();
+
+        assert!(matches!(
+            sync_snapshot(&mut conn),
+            Err("vocabulary_storage_unavailable")
+        ));
+
+        conn.execute_batch(COLLECTED_SCHEMA).unwrap();
+        let snapshot = sync_snapshot(&mut conn).unwrap();
+        assert_eq!(snapshot.confirmed[0].term, "ConfirmedWord");
+        assert!(snapshot.liked_terms.is_empty());
+    }
 }

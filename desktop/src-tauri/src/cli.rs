@@ -11,10 +11,6 @@ pub struct CliArgs {
     #[arg(long)]
     pub cleanup_only: bool,
 
-    /// Import ANTHROPIC_API_KEY from a local .env.local into Windows protection.
-    #[arg(long, value_name = "ENV_FILE")]
-    pub import_key_file: Option<PathBuf>,
-
     /// Optional maintenance result containing booleans only, never credentials.
     #[arg(long, value_name = "JSON")]
     pub maintenance_report: Option<PathBuf>,

@@ -943,8 +943,10 @@ pub fn change_whats_new_last_seen_version_setting(
 #[specta::specta]
 pub fn update_custom_words(app: AppHandle, words: Vec<String>) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
-    settings.custom_words = words;
+    let before = std::mem::replace(&mut settings.custom_words, words.clone());
     settings::write_settings(&app, settings);
+    crate::cloud_gateway::note_custom_words_changed(&app, &before, &words);
+    crate::cloud_gateway::schedule_auto_vocabulary_sync(&app);
     Ok(())
 }
 

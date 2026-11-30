@@ -18,7 +18,6 @@ export const useDictationCleanupSettings = () => {
   const [config, setConfig] = useState<DictationConfigView | null>(null);
   const [busy, setBusy] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [key, setKey] = useState("");
   const [dirty, setDirty] = useState(false);
 
   const load = useCallback(async () => {
@@ -69,96 +68,21 @@ export const useDictationCleanupSettings = () => {
     }
   };
 
-  const changeKey = async (clear: boolean) => {
-    setBusy(true);
-    try {
-      if (clear) await dictationCommands.clearClaudeKey();
-      else await dictationCommands.setClaudeKey(key.trim());
-      const view = await dictationCommands.getConfig();
-      setConfig((previous) =>
-        previous
-          ? { ...previous, claude_key_configured: view.claude_key_configured }
-          : view,
-      );
-      toast.success(
-        t(
-          clear ? "dictation.cleanup.keyRemoved" : "dictation.cleanup.keySaved",
-        ),
-      );
-    } catch {
-      toast.error(t("dictation.cleanup.keyFailed"));
-    } finally {
-      setKey("");
-      setBusy(false);
-    }
-  };
-
   return {
     config,
     setConfig,
     busy,
     loadFailed,
-    key,
-    setKey,
     dirty,
     setDirty,
     load,
     save,
-    changeKey,
   };
 };
 
 interface CleanupSettingsProps {
   settings: ReturnType<typeof useDictationCleanupSettings>;
 }
-
-export const ClaudeKeySettings = ({ settings }: CleanupSettingsProps) => {
-  const { t } = useTranslation();
-  const { config, busy, loadFailed, key, setKey, changeKey } = settings;
-  if (!config || loadFailed || config.mode !== "claude") return null;
-
-  return (
-    <div className="space-y-2 border-t border-mid-gray/15 pt-4">
-      <p className="text-sm font-medium">{t("dictation.cleanup.keyLabel")}</p>
-      <p className="text-xs text-text/65">
-        {t(
-          config.claude_key_configured
-            ? "dictation.cleanup.keyConfigured"
-            : "dictation.cleanup.keyMissing",
-        )}
-      </p>
-      <div className="flex flex-wrap items-center gap-2">
-        <Input
-          type="password"
-          autoComplete="new-password"
-          spellCheck={false}
-          value={key}
-          onChange={(event) => setKey(event.target.value)}
-          disabled={busy}
-          aria-label={t("dictation.cleanup.keyLabel")}
-          placeholder={t("dictation.cleanup.keyPlaceholder")}
-          className="min-w-0 basis-48 flex-1"
-        />
-        <Button
-          variant="secondary"
-          disabled={busy || !key.trim()}
-          onClick={() => changeKey(false)}
-        >
-          {t("dictation.cleanup.saveKey")}
-        </Button>
-        {config.claude_key_configured && (
-          <Button
-            variant="danger-ghost"
-            disabled={busy}
-            onClick={() => changeKey(true)}
-          >
-            {t("dictation.cleanup.removeKey")}
-          </Button>
-        )}
-      </div>
-    </div>
-  );
-};
 
 export const DictationCleanup = ({ settings }: CleanupSettingsProps) => {
   const { t } = useTranslation();
@@ -187,7 +111,7 @@ export const DictationCleanup = ({ settings }: CleanupSettingsProps) => {
                 role="group"
                 aria-label={t("dictation.cleanup.mode")}
               >
-                {(["claude", "local", "off"] as const).map(
+                {(["cloud", "local", "off"] as const).map(
                   (mode: CleanupMode) => (
                     <Button
                       key={mode}
@@ -213,7 +137,7 @@ export const DictationCleanup = ({ settings }: CleanupSettingsProps) => {
             <p className="text-xs text-text/65">
               {t(`dictation.cleanup.hints.${config.mode}`)}
             </p>
-            {config.mode === "claude" && <DictationCloudControl />}
+            {config.mode === "cloud" && <DictationCloudControl />}
             {config.mode !== "off" && (
               <details className="group border-t border-mid-gray/15">
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-md py-2 text-sm font-medium hover:text-text/70 focus-visible:outline-2 focus-visible:outline-logo-primary [&::-webkit-details-marker]:hidden">
@@ -228,7 +152,7 @@ export const DictationCleanup = ({ settings }: CleanupSettingsProps) => {
                   <p className="text-xs text-text/65">
                     {t("dictation.cleanup.description")}
                   </p>
-                  {config.mode === "claude" && (
+                  {config.mode === "cloud" && (
                     <div className="space-y-1 text-xs text-text/65">
                       <p>{t("dictation.cloud.hint")}</p>
                       <p>{t("dictation.cloud.policy")}</p>
