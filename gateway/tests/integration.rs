@@ -25,6 +25,25 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
 
+#[test]
+fn internal_trial_rejects_startup_without_a_shared_openai_budget() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_local-dictation-gateway"))
+        .env_remove("GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS")
+        .env_remove("GATEWAY_OPENAI_MONTHLY_OPENING_CENTS")
+        .env_remove("GATEWAY_OPENAI_MONTHLY_OPENING_MONTH")
+        .env("GATEWAY_INTERNAL_ASR_TRIAL", "1")
+        .env("GATEWAY_AUTH_TOKENS", "desktop=local-test-token-123")
+        .env("GATEWAY_BIND_ADDR", "invalid-bind-address")
+        .env("GATEWAY_DB_PATH", ":memory:")
+        .env("OPENAI_API_KEY", "mock-test-key")
+        .env("OPENAI_CLEANUP_MODEL", "")
+        .env("GATEWAY_BATCH_ASR_MODE", "openai")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS"));
+}
+
 #[tokio::test]
 async fn cleanup_endpoint_authenticates_before_rejecting_payloads() {
     let log = Arc::new(Mutex::new(MockUpstreamLog::default()));
@@ -333,6 +352,8 @@ async fn spawn_gateway_with_cleanup_model(
         openai_realtime_asr_model: Some("gpt-live-transcribe".into()),
         openai_cleanup_model: cleanup_model.map(str::to_owned),
         batch_asr: None,
+        openai_monthly_budget: None,
+        internal_trial: false,
         max_audio_bytes: 1024 * 1024,
         asr_timeout_ms: 5_000,
         cleanup_timeout_ms,

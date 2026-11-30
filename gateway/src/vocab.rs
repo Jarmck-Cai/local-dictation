@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_SYNC_BATCH: usize = 2_000;
 const MAX_TOTAL_ROWS: i64 = 5_000;
 const MAX_ALIASES: usize = 20;
+const OPENAI_BUDGET_STORE_ERROR: &str = "openai_monthly_budget_store_unavailable";
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS gateway_meta (
@@ -40,6 +41,11 @@ CREATE TABLE IF NOT EXISTS gateway_asr_usage (
     period INTEGER NOT NULL,
     used INTEGER NOT NULL CHECK (used >= 0)
 );
+
+CREATE TABLE IF NOT EXISTS gateway_openai_monthly_usage (
+    month_utc TEXT PRIMARY KEY NOT NULL,
+    used_micros INTEGER NOT NULL CHECK (used_micros >= 0)
+) STRICT;
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +214,46 @@ impl VocabularyStore {
         )
         .map_err(|_| "asr_usage_store_unavailable")?;
         Ok(())
+    }
+
+    pub(crate) fn record_openai_monthly_opening(
+        &self,
+        month_utc: &str,
+        opening_micros: i64,
+    ) -> Result<(), &'static str> {
+        let conn = self.conn.lock().map_err(|_| OPENAI_BUDGET_STORE_ERROR)?;
+        conn.execute(
+            "INSERT INTO gateway_openai_monthly_usage(month_utc, used_micros) VALUES (?1, ?2)
+             ON CONFLICT(month_utc) DO UPDATE SET used_micros = excluded.used_micros
+             WHERE gateway_openai_monthly_usage.used_micros < excluded.used_micros",
+            params![month_utc, opening_micros],
+        )
+        .map_err(|_| OPENAI_BUDGET_STORE_ERROR)?;
+        Ok(())
+    }
+
+    pub(crate) fn reserve_openai_monthly_usage(
+        &self,
+        utc_time: &str,
+        micros: i64,
+        limit_micros: i64,
+    ) -> Result<bool, &'static str> {
+        if micros <= 0 || micros > limit_micros {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().map_err(|_| OPENAI_BUDGET_STORE_ERROR)?;
+        // Reserve and check the cap in one SQLite write, including across connections.
+        let changed = conn
+            .execute(
+                "INSERT INTO gateway_openai_monthly_usage(month_utc, used_micros)
+                 VALUES (strftime('%Y-%m', ?1), ?2)
+                 ON CONFLICT(month_utc) DO UPDATE
+                 SET used_micros = gateway_openai_monthly_usage.used_micros + excluded.used_micros
+                 WHERE gateway_openai_monthly_usage.used_micros <= ?3",
+                params![utc_time, micros, limit_micros - micros],
+            )
+            .map_err(|_| OPENAI_BUDGET_STORE_ERROR)?;
+        Ok(changed != 0)
     }
 
     pub fn summary(&self) -> Result<(i64, u32), &'static str> {

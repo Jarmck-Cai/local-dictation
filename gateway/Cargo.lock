@@ -814,13 +814,14 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "local-dictation-gateway"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
  "env_logger",
  "futures-util",
  "log",
+ "rand 0.9.5",
  "reqwest",
  "rusqlite",
  "serde",

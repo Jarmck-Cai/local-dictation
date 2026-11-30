@@ -1,7 +1,9 @@
-//! Relays one authenticated push-to-talk recording to OpenAI Realtime.
+//! Delivers one authenticated push-to-talk recording over the live protocol.
 
+use crate::experiment::{pcm_to_wav, Assignment, RealtimeEstimate, TrialStats};
 use crate::{
-    authenticate, upstream, ApiError, AppState, DictateContext, DictateMetadata, DictateResponse,
+    authenticate, batch_asr, upstream, ApiError, AppState, DictateContext, DictateMetadata,
+    DictateResponse, DEFAULT_MAX_AUDIO_BYTES,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -13,8 +15,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{
@@ -34,6 +37,10 @@ const STREAM_LIFETIME: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(120);
+// Finish work and delivery fit within the Windows client's shortest 6 s
+// live deadline, with room for the network trip.
+const TRIAL_BATCH_ASR_TIMEOUT: Duration = Duration::from_millis(4_500);
+const TRIAL_BATCH_FINALIZE_TIMEOUT: Duration = Duration::from_millis(5_500);
 const CLIENT_DISCONNECTED: &str = "stream_client_disconnected";
 
 type RealtimeSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -51,25 +58,41 @@ pub(super) async fn handle_stream(
             code: "realtime_asr_not_configured",
         });
     }
+    let assignment = Assignment::choose(state.config.internal_trial, &device_id, rand::random);
     Ok(ws
         .read_buffer_size(8 * 1024)
         .max_message_size(MAX_CLIENT_MESSAGE)
         .max_frame_size(MAX_CLIENT_MESSAGE)
         .on_upgrade(move |mut socket| async move {
-            let result = timeout(STREAM_LIFETIME, run(&mut socket, &state, device_id))
-                .await
-                .unwrap_or(Err("stream_session_timeout"));
+            let mut stats = TrialStats::new(assignment);
+            let result = timeout(
+                STREAM_LIFETIME,
+                run(&mut socket, &state, &device_id, &mut stats),
+            )
+            .await
+            .unwrap_or(Err("stream_session_timeout"));
             if let Err(code) = result {
                 if code != CLIENT_DISCONNECTED {
                     log::warn!("dictate_stream_failed reason={code}");
-                    let _ = send_client(&mut socket, &json!({"type": "error", "code": code})).await;
+                    let _ = send_client(
+                        &mut socket,
+                        &json!({"type": "error", "code": code}),
+                        final_write_timeout(&stats),
+                    )
+                    .await;
                 }
             }
+            stats.log(&device_id, result);
         })
         .into_response())
 }
 
-async fn run(socket: &mut WebSocket, state: &AppState, device_id: String) -> StreamResult<()> {
+async fn run(
+    socket: &mut WebSocket,
+    state: &AppState,
+    device_id: &str,
+    stats: &mut TrialStats,
+) -> StreamResult<()> {
     let metadata = match timeout(CONNECT_TIMEOUT, read_client(socket)).await {
         Ok(Ok(Message::Text(text))) => {
             serde_json::from_str::<DictateMetadata>(&text).map_err(|_| "invalid_metadata_json")?
@@ -78,9 +101,28 @@ async fn run(socket: &mut WebSocket, state: &AppState, device_id: String) -> Str
         Ok(Ok(_)) => return Err("missing_stream_metadata"),
         Err(_) => return Err("stream_metadata_timeout"),
     };
-    let context = DictateContext::new(state, device_id, metadata);
-    send_client(socket, &json!({"type": "ready", "cleanup_v1": true})).await?;
-    let (raw, audio_len, asr_ms, mut finish) = transcribe(socket, state, &context).await?;
+    let context = DictateContext::new(state, device_id.to_owned(), metadata);
+    send_client(
+        socket,
+        &json!({"type": "ready", "cleanup_v1": true}),
+        WRITE_TIMEOUT,
+    )
+    .await?;
+    let recognition = if stats.assignment == Assignment::DesktopBatch {
+        transcribe_batch(socket, state, &context, stats).await
+    } else {
+        transcribe_realtime(socket, state, &context, stats).await
+    };
+    stats.asr_ms = stats.finish_started.map(|started| {
+        if !stats.realtime_attempted && stats.batch.last_provider.is_none() && recognition.is_ok() {
+            0
+        } else {
+            started.elapsed().as_millis() as u64
+        }
+    });
+    let (raw, mut finish) = recognition?;
+    stats.empty_result = raw.trim().is_empty();
+    let asr_ms = stats.asr_ms.unwrap_or(0);
     let mut response = DictateResponse::recognition(raw, asr_ms, context.vocabulary_revision);
     if finish.cleanup_requested && !response.raw_text.trim().is_empty() {
         if !finish.cleanup_skipped {
@@ -109,12 +151,12 @@ async fn run(socket: &mut WebSocket, state: &AppState, device_id: String) -> Str
     log::info!(
         "dictate_stream_ok device={} audio_bytes={} asr_ms={} cleanup_ms={} cleanup_applied={}",
         context.device_id,
-        audio_len,
+        stats.audio_bytes,
         asr_ms,
         response.cleanup_ms,
         response.cleanup_applied
     );
-    send_client(socket, &response).await
+    send_client(socket, &response, final_write_timeout(stats)).await
 }
 
 enum ClientFrame {
@@ -130,9 +172,11 @@ struct FinishControl {
 }
 
 impl FinishControl {
-    fn new(context: &DictateContext, cleanup_v1: bool) -> Self {
+    fn new(context: &DictateContext, cleanup_v1: bool, stats: &mut TrialStats) -> Self {
+        let started_at = Instant::now();
+        stats.finish_started = Some(started_at);
         Self {
-            started_at: Instant::now(),
+            started_at,
             // An old client authorizes the old behavior at start. Only the
             // new protocol sends false at start and opts in on finish.
             cleanup_requested: !context.meta.cleanup_enabled && cleanup_v1,
@@ -180,9 +224,24 @@ async fn next_frame(socket: &mut WebSocket) -> StreamResult<ClientFrame> {
     }
 }
 
-async fn send_client<T: Serialize>(socket: &mut WebSocket, message: &T) -> StreamResult<()> {
+fn final_write_timeout(stats: &TrialStats) -> Duration {
+    stats
+        .finish_started
+        .filter(|_| stats.assignment == Assignment::DesktopBatch)
+        .map_or(WRITE_TIMEOUT, |started| {
+            TRIAL_BATCH_FINALIZE_TIMEOUT
+                .saturating_sub(started.elapsed())
+                .min(WRITE_TIMEOUT)
+        })
+}
+
+async fn send_client<T: Serialize>(
+    socket: &mut WebSocket,
+    message: &T,
+    budget: Duration,
+) -> StreamResult<()> {
     let message = serde_json::to_string(message).map_err(|_| "invalid_stream_response")?;
-    timeout(WRITE_TIMEOUT, socket.send(Message::Text(message.into())))
+    timeout(budget, socket.send(Message::Text(message.into())))
         .await
         .map_err(|_| "stream_write_timeout")?
         .map_err(|_| CLIENT_DISCONNECTED)
@@ -196,26 +255,24 @@ fn account_audio(total: &mut usize, bytes: usize, limit: usize) -> StreamResult<
     Ok(())
 }
 
-async fn transcribe(
+async fn transcribe_realtime(
     socket: &mut WebSocket,
     state: &AppState,
     context: &DictateContext,
-) -> StreamResult<(String, usize, u64, FinishControl)> {
+    stats: &mut TrialStats,
+) -> StreamResult<(String, FinishControl)> {
     let limit = state.config.max_audio_bytes;
-    let mut audio_len = 0;
     let first = loop {
         match next_frame(socket).await? {
             ClientFrame::Finish { cleanup_v1 } => {
                 return Ok((
                     String::new(),
-                    audio_len,
-                    0,
-                    FinishControl::new(context, cleanup_v1),
+                    FinishControl::new(context, cleanup_v1, stats),
                 ));
             }
             ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
             ClientFrame::Audio(frame) => {
-                account_audio(&mut audio_len, frame.len(), limit)?;
+                account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
                 // Avoid opening an upstream session for empty or digital-silence
                 // recordings. Do not trim audio once real input has arrived.
                 if frame.iter().any(|byte| *byte != 0) {
@@ -226,6 +283,8 @@ async fn transcribe(
     };
 
     let mut startup_bytes = first.len();
+    reserve_realtime(state, &mut stats.realtime_cost, 0..startup_bytes)?;
+    stats.realtime_attempted = true;
     let mut startup_frames = vec![first];
     let mut finish: Option<FinishControl> = None;
     let connect = timeout(CONNECT_TIMEOUT, open_upstream(state, context));
@@ -241,13 +300,13 @@ async fn transcribe(
                 }
                 match frame {
                     ClientFrame::Audio(frame) => {
-                        account_audio(&mut audio_len, frame.len(), limit)?;
+                        account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
                         account_audio(&mut startup_bytes, frame.len(), MAX_STARTUP_AUDIO_BYTES)
                             .map_err(|_| "asr_startup_buffer_full")?;
                         startup_frames.push(frame);
                     }
                     ClientFrame::Finish { cleanup_v1 } => {
-                        finish = Some(FinishControl::new(context, cleanup_v1));
+                        finish = Some(FinishControl::new(context, cleanup_v1, stats));
                     }
                     ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
                 }
@@ -255,8 +314,14 @@ async fn transcribe(
         }
     };
 
-    let mut sent_bytes = startup_bytes;
+    let mut sent_bytes = 0;
     for frame in startup_frames {
+        reserve_realtime(
+            state,
+            &mut stats.realtime_cost,
+            sent_bytes..sent_bytes + frame.len(),
+        )?;
+        sent_bytes += frame.len();
         append_audio(&mut upstream, &frame).await?;
     }
     let mut preview = Preview::default();
@@ -267,11 +332,12 @@ async fn transcribe(
         tokio::select! {
             frame = next_frame(socket) => match frame? {
                 ClientFrame::Audio(frame) => {
-                    account_audio(&mut audio_len, frame.len(), limit)?;
+                    account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
+                    reserve_realtime(state, &mut stats.realtime_cost, sent_bytes..sent_bytes + frame.len())?;
                     sent_bytes += frame.len();
                     append_audio(&mut upstream, &frame).await?;
                 }
-                ClientFrame::Finish { cleanup_v1 } => break FinishControl::new(context, cleanup_v1),
+                ClientFrame::Finish { cleanup_v1 } => break FinishControl::new(context, cleanup_v1, stats),
                 ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
             },
             event = read_upstream(&mut upstream) => {
@@ -284,6 +350,11 @@ async fn transcribe(
 
     let finalize = async {
         if sent_bytes < MIN_COMMIT_BYTES {
+            reserve_realtime(
+                state,
+                &mut stats.realtime_cost,
+                sent_bytes..MIN_COMMIT_BYTES,
+            )?;
             let padding = vec![0; MIN_COMMIT_BYTES - sent_bytes];
             append_audio(&mut upstream, &padding).await?;
         }
@@ -303,12 +374,76 @@ async fn transcribe(
             result = &mut finalize => break result.map_err(|_| "asr_timeout")??,
         }
     };
-    Ok((
-        raw,
-        audio_len,
-        finish.started_at.elapsed().as_millis() as u64,
-        finish,
-    ))
+    Ok((raw, finish))
+}
+
+fn reserve_realtime(
+    state: &AppState,
+    cost: &mut RealtimeEstimate,
+    frame: Range<usize>,
+) -> StreamResult<()> {
+    let utc_day = if state.config.openai_monthly_budget.is_some() {
+        Some(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "asr_clock_invalid")?
+                .as_secs()
+                / 86_400,
+        )
+    } else {
+        None
+    };
+    cost.cover(frame, utc_day, |micros| state.reserve_openai(micros))
+}
+
+async fn transcribe_batch(
+    socket: &mut WebSocket,
+    state: &AppState,
+    context: &DictateContext,
+    stats: &mut TrialStats,
+) -> StreamResult<(String, FinishControl)> {
+    let limit = state.config.max_audio_bytes.min(DEFAULT_MAX_AUDIO_BYTES);
+    let mut pcm = Vec::new();
+    let mut finish = loop {
+        match next_frame(socket).await? {
+            ClientFrame::Audio(frame) => {
+                account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
+                pcm.extend_from_slice(&frame);
+            }
+            ClientFrame::Finish { cleanup_v1 } => {
+                break FinishControl::new(context, cleanup_v1, stats)
+            }
+            ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
+        }
+    };
+    if !pcm.iter().any(|byte| *byte != 0) {
+        return Ok((String::new(), finish));
+    }
+    let wav = pcm_to_wav(&pcm);
+    drop(pcm);
+    let audio = upstream::AudioPayload::validate(wav, Some("audio.wav"), Some("audio/wav"), limit)?;
+    let budget = TRIAL_BATCH_ASR_TIMEOUT
+        .checked_sub(finish.started_at.elapsed())
+        .ok_or("asr_timeout")?;
+    let transcribe = timeout(
+        budget,
+        batch_asr::transcribe_with_timeout_observed(
+            state,
+            context,
+            audio,
+            Some(budget),
+            &mut stats.batch,
+        ),
+    );
+    tokio::pin!(transcribe);
+    let (raw, _) = loop {
+        tokio::select! {
+            biased;
+            result = &mut transcribe => break result.map_err(|_| "asr_timeout")??,
+            frame = next_frame(socket) => finish.skip_cleanup(frame?)?,
+        }
+    };
+    Ok((raw, finish))
 }
 
 #[derive(Default)]
@@ -336,7 +471,12 @@ impl Preview {
             .last_sent
             .is_none_or(|last| last.elapsed() >= PREVIEW_INTERVAL)
         {
-            send_client(socket, &json!({"type": "partial", "text": self.text})).await?;
+            send_client(
+                socket,
+                &json!({"type": "partial", "text": self.text}),
+                WRITE_TIMEOUT,
+            )
+            .await?;
             self.last_sent = Some(Instant::now());
         }
         Ok(())

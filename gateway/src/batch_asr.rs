@@ -1,9 +1,11 @@
 use crate::auth::SecretString;
-use crate::upstream::{self, AudioPayload, OpenAiAsrRequest};
+use crate::monthly_budget::EXHAUSTED;
+use crate::upstream::{self, AudioPayload, OpenAiAsrRequest, ReserveOpenAiBudget};
 use crate::vocab::VocabularyStore;
 use crate::{AppState, DictateContext, DEFAULT_OPENAI_ASR_MODEL, DEFAULT_OPENAI_BASE_URL};
 use std::future::Future;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 pub const CLOUDFLARE_MODEL: &str = "@cf/openai/whisper-large-v3-turbo";
 const DEFAULT_CLOUDFLARE_DAILY_SECONDS: i64 = 12_000;
@@ -26,6 +28,26 @@ impl Provider {
             Self::Cloudflare => "cloudflare",
             Self::OpenAi => "openai",
             Self::DeepSeek => "deepseek",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct BatchAttemptStats {
+    pub(crate) last_provider: Option<&'static str>,
+    pub(crate) openai_reserved_micros: u64,
+    pub(crate) cloudflare_attempted: bool,
+    pub(crate) openai_attempted: bool,
+    pub(crate) deepseek_attempted: bool,
+}
+
+impl BatchAttemptStats {
+    fn record_attempt(&mut self, provider: Provider) {
+        self.last_provider = Some(provider.name());
+        match provider {
+            Provider::Cloudflare => self.cloudflare_attempted = true,
+            Provider::OpenAi => self.openai_attempted = true,
+            Provider::DeepSeek => self.deepseek_attempted = true,
         }
     }
 }
@@ -102,109 +124,210 @@ pub(crate) async fn transcribe(
     context: &DictateContext,
     audio: AudioPayload,
 ) -> Result<(String, &'static str), &'static str> {
-    let Some(routing) = &state.config.batch_asr else {
-        let text = transcribe_openai(state, context, audio, state.config.asr_timeout_ms).await?;
-        return Ok((text, "openai"));
-    };
-    let seconds = wav_seconds(&audio.bytes).ok_or("asr_routed_pcm_wav_required")?;
-    let day = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "asr_clock_invalid")?
-        .as_secs() as i64
-        / 86_400;
-    let total = Duration::from_millis(state.config.asr_timeout_ms).min(MAX_ROUTED_TIMEOUT);
-    route_batch(
-        &state.vocab,
-        routing,
-        day,
-        seconds,
-        total,
-        |provider, timeout| {
-            let audio = &audio;
-            async move {
-                match provider {
-                    Provider::Cloudflare => {
-                        upstream::transcribe_cloudflare(
-                            &state.http,
-                            &routing.cloudflare_url,
-                            &routing.cloudflare_key,
-                            audio,
-                            context.meta.language.as_deref(),
-                            &context.prompt_terms,
-                            timeout,
-                        )
-                        .await
-                    }
-                    Provider::OpenAi => {
-                        transcribe_openai(state, context, audio.clone(), timeout.as_millis() as u64)
-                            .await
-                    }
-                    Provider::DeepSeek => {
-                        upstream::transcribe_deepseek(
-                            &state.http,
-                            &routing.deepseek_key,
-                            audio.clone(),
-                            timeout,
-                        )
-                        .await
-                    }
-                }
-            }
-        },
+    transcribe_with_timeout(state, context, audio, None).await
+}
+
+pub(crate) async fn transcribe_with_timeout(
+    state: &AppState,
+    context: &DictateContext,
+    audio: AudioPayload,
+    max: Option<Duration>,
+) -> Result<(String, &'static str), &'static str> {
+    transcribe_with_timeout_observed(
+        state,
+        context,
+        audio,
+        max,
+        &mut BatchAttemptStats::default(),
     )
     .await
-    .map(|(text, provider)| (text, provider.name()))
+}
+
+pub(crate) async fn transcribe_with_timeout_observed(
+    state: &AppState,
+    context: &DictateContext,
+    audio: AudioPayload,
+    max: Option<Duration>,
+    stats: &mut BatchAttemptStats,
+) -> Result<(String, &'static str), &'static str> {
+    let mut total = Duration::from_millis(state.config.asr_timeout_ms);
+    let routing = state.config.batch_asr.as_ref();
+    if routing.is_some() {
+        total = total.min(MAX_ROUTED_TIMEOUT);
+    }
+    if let Some(max) = max {
+        total = total.min(max);
+    }
+    if total.is_zero() {
+        return Err("asr_timeout");
+    }
+    let deadline = Instant::now() + total;
+    let reserve_openai = |micros| state.reserve_openai(micros);
+    let monthly_reservation = state
+        .config
+        .openai_monthly_budget
+        .as_ref()
+        .map(|_| &reserve_openai as &ReserveOpenAiBudget<'_>);
+
+    let attempt = async {
+        let Some(routing) = routing else {
+            if let Some(reserve) = monthly_reservation {
+                let cost = openai_monthly_cost(&audio.bytes)?;
+                reserve(cost)?;
+                stats.openai_reserved_micros = cost;
+            }
+            let timeout = deadline.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {
+                return Err("asr_timeout");
+            }
+            stats.record_attempt(Provider::OpenAi);
+            let text = transcribe_openai(state, context, audio, timeout.as_millis() as u64).await?;
+            return Ok((text, Provider::OpenAi));
+        };
+        let seconds = wav_seconds(&audio.bytes).ok_or("asr_routed_pcm_wav_required")?;
+        let day = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "asr_clock_invalid")?
+            .as_secs() as i64
+            / 86_400;
+        route_batch(
+            BatchUsage {
+                store: &state.vocab,
+                day,
+                seconds,
+                monthly_reservation,
+            },
+            routing,
+            deadline,
+            stats,
+            |provider, timeout| {
+                let audio = &audio;
+                async move {
+                    match provider {
+                        Provider::Cloudflare => {
+                            upstream::transcribe_cloudflare(
+                                &state.http,
+                                &routing.cloudflare_url,
+                                &routing.cloudflare_key,
+                                audio,
+                                context.meta.language.as_deref(),
+                                &context.prompt_terms,
+                                timeout,
+                            )
+                            .await
+                        }
+                        Provider::OpenAi => {
+                            transcribe_openai(
+                                state,
+                                context,
+                                audio.clone(),
+                                timeout.as_millis() as u64,
+                            )
+                            .await
+                        }
+                        Provider::DeepSeek => {
+                            upstream::transcribe_deepseek(
+                                &state.http,
+                                &routing.deepseek_key,
+                                audio.clone(),
+                                timeout,
+                            )
+                            .await
+                        }
+                    }
+                }
+            },
+        )
+        .await
+    };
+    tokio::time::timeout_at(deadline, attempt)
+        .await
+        .map_err(|_| "asr_timeout")?
+        .map(|(text, provider)| (text, provider.name()))
+}
+
+struct BatchUsage<'a> {
+    store: &'a VocabularyStore,
+    day: i64,
+    seconds: i64,
+    monthly_reservation: Option<&'a ReserveOpenAiBudget<'a>>,
 }
 
 async fn route_batch<F, Fut>(
-    usage: &VocabularyStore,
+    usage: BatchUsage<'_>,
     routing: &BatchAsrConfig,
-    day: i64,
-    seconds: i64,
-    total: Duration,
+    deadline: Instant,
+    stats: &mut BatchAttemptStats,
     mut send: F,
 ) -> Result<(String, Provider), &'static str>
 where
     F: FnMut(Provider, Duration) -> Fut,
     Fut: Future<Output = Result<String, &'static str>>,
 {
-    let started = Instant::now();
-
-    if usage.reserve_asr_usage("cloudflare", day, seconds, routing.cloudflare_daily_seconds)? {
-        let timeout = total
-            .saturating_sub(started.elapsed())
+    if usage.store.reserve_asr_usage(
+        "cloudflare",
+        usage.day,
+        usage.seconds,
+        routing.cloudflare_daily_seconds,
+    )? {
+        let timeout = deadline
+            .saturating_duration_since(Instant::now())
             .min(MAX_PRIMARY_TIMEOUT);
+        if timeout.is_zero() {
+            return Err("asr_timeout");
+        }
+        stats.record_attempt(Provider::Cloudflare);
         match send(Provider::Cloudflare, timeout).await {
             Ok(text) => return Ok((text, Provider::Cloudflare)),
             Err(code) => {
                 log::warn!("batch_asr_try_failed provider=cloudflare reason={code}");
                 if code == "asr_cloudflare_daily_limit" {
-                    usage.exhaust_asr_quota("cloudflare", day, routing.cloudflare_daily_seconds)?;
+                    usage.store.exhaust_asr_quota(
+                        "cloudflare",
+                        usage.day,
+                        routing.cloudflare_daily_seconds,
+                    )?;
                 }
             }
         }
     }
 
-    let remaining = total.saturating_sub(started.elapsed());
-    if remaining >= Duration::from_secs(1)
-        && usage.reserve_asr_usage(
-            "openai_batch",
-            0,
-            seconds * OPENAI_MICRODOLLARS_PER_SECOND,
-            routing.openai_budget_micros,
-        )?
-    {
-        let timeout = (remaining / 2).min(MAX_OPENAI_TIMEOUT);
-        match send(Provider::OpenAi, timeout).await {
-            Ok(text) => return Ok((text, Provider::OpenAi)),
-            Err(code) => log::warn!("batch_asr_try_failed provider=openai reason={code}"),
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining >= Duration::from_secs(1) {
+        let cost = usage.seconds * OPENAI_MICRODOLLARS_PER_SECOND;
+        let reserved = match usage.monthly_reservation {
+            Some(reserve) => match reserve(cost as u64) {
+                Ok(()) => true,
+                Err(EXHAUSTED) => false,
+                Err(code) => return Err(code),
+            },
+            None => usage.store.reserve_asr_usage(
+                "openai_batch",
+                0,
+                cost,
+                routing.openai_budget_micros,
+            )?,
+        };
+        if reserved {
+            stats.openai_reserved_micros = cost as u64;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let timeout = (remaining / 2).min(MAX_OPENAI_TIMEOUT);
+            if timeout.is_zero() {
+                return Err("asr_timeout");
+            }
+            stats.record_attempt(Provider::OpenAi);
+            match send(Provider::OpenAi, timeout).await {
+                Ok(text) => return Ok((text, Provider::OpenAi)),
+                Err(code) => log::warn!("batch_asr_try_failed provider=openai reason={code}"),
+            }
         }
     }
 
-    let timeout = total.saturating_sub(started.elapsed());
+    let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
         return Err("asr_timeout");
     }
+    stats.record_attempt(Provider::DeepSeek);
     send(Provider::DeepSeek, timeout)
         .await
         .map(|text| (text, Provider::DeepSeek))
@@ -233,6 +356,11 @@ async fn transcribe_openai(
         },
     )
     .await
+}
+
+fn openai_monthly_cost(audio: &[u8]) -> Result<u64, &'static str> {
+    let seconds = wav_seconds(audio).ok_or("asr_routed_pcm_wav_required")?;
+    Ok((seconds * OPENAI_MICRODOLLARS_PER_SECOND) as u64)
 }
 
 /// The Windows batch client sends 16 kHz mono PCM16. Calculate the reservation
@@ -296,6 +424,17 @@ mod tests {
         assert_eq!(wav_seconds(&wav(4)[..45]), None);
     }
 
+    #[test]
+    fn openai_monthly_batch_reserves_each_started_audio_second() {
+        assert_eq!(openai_monthly_cost(&wav(1)), Ok(75));
+        assert_eq!(openai_monthly_cost(&wav(16_000)), Ok(75));
+        assert_eq!(openai_monthly_cost(&wav(16_001)), Ok(150));
+        assert_eq!(
+            openai_monthly_cost(b"invalid"),
+            Err("asr_routed_pcm_wav_required")
+        );
+    }
+
     fn routing() -> BatchAsrConfig {
         BatchAsrConfig {
             cloudflare_url: String::new(),
@@ -303,6 +442,64 @@ mod tests {
             deepseek_key: SecretString::new("mock-deepseek").unwrap(),
             cloudflare_daily_seconds: 10,
             openai_budget_micros: 10 * OPENAI_MICRODOLLARS_PER_SECOND,
+        }
+    }
+
+    fn legacy_usage(store: &VocabularyStore, day: i64, seconds: i64) -> BatchUsage<'_> {
+        BatchUsage {
+            store,
+            day,
+            seconds,
+            monthly_reservation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn monthly_budget_replaces_legacy_cap_and_skips_only_exhaustion() {
+        let store = VocabularyStore::open_in_memory().unwrap();
+        let config = BatchAsrConfig {
+            cloudflare_daily_seconds: 0,
+            openai_budget_micros: 0,
+            ..routing()
+        };
+
+        for (reservation, expected) in [
+            (Ok(()), Ok(Provider::OpenAi)),
+            (
+                Err("openai_monthly_budget_exhausted"),
+                Ok(Provider::DeepSeek),
+            ),
+            (
+                Err("openai_budget_store_unavailable"),
+                Err("openai_budget_store_unavailable"),
+            ),
+        ] {
+            let reserve = |micros| {
+                assert_eq!(micros, 150);
+                reservation
+            };
+            let mut stats = BatchAttemptStats::default();
+            let result = route_batch(
+                BatchUsage {
+                    monthly_reservation: Some(&reserve),
+                    ..legacy_usage(&store, 10, wav_seconds(&wav(16_001)).unwrap())
+                },
+                &config,
+                Instant::now() + MAX_ROUTED_TIMEOUT,
+                &mut stats,
+                |_, _| ready(Ok("test".to_owned())),
+            )
+            .await;
+
+            assert_eq!(result.map(|(_, provider)| provider), expected);
+            assert_eq!(stats.last_provider, expected.ok().map(Provider::name));
+            assert!(!stats.cloudflare_attempted);
+            assert_eq!(stats.openai_attempted, expected == Ok(Provider::OpenAi));
+            assert_eq!(stats.deepseek_attempted, expected == Ok(Provider::DeepSeek));
+            assert_eq!(
+                stats.openai_reserved_micros,
+                if reservation.is_ok() { 150 } else { 0 }
+            );
         }
     }
 
@@ -320,11 +517,10 @@ mod tests {
         ] {
             calls.clear();
             let (_, chosen) = route_batch(
-                &usage,
+                legacy_usage(&usage, day, 10),
                 &config,
-                day,
-                10,
-                MAX_ROUTED_TIMEOUT,
+                Instant::now() + MAX_ROUTED_TIMEOUT,
+                &mut BatchAttemptStats::default(),
                 |provider, timeout| {
                     assert!(timeout <= MAX_ROUTED_TIMEOUT);
                     calls.push(provider);
@@ -344,11 +540,10 @@ mod tests {
         let config = routing();
         let mut calls = Vec::new();
         let (_, chosen) = route_batch(
-            &usage,
+            legacy_usage(&usage, 10, 10),
             &config,
-            10,
-            10,
-            MAX_ROUTED_TIMEOUT,
+            Instant::now() + MAX_ROUTED_TIMEOUT,
+            &mut BatchAttemptStats::default(),
             |provider, _| {
                 calls.push(provider);
                 ready(if provider == Provider::DeepSeek {
@@ -377,11 +572,10 @@ mod tests {
         let mut calls = Vec::new();
         for day in [10, 10, 11] {
             route_batch(
-                &usage,
+                legacy_usage(&usage, day, 1),
                 &config,
-                day,
-                1,
-                MAX_ROUTED_TIMEOUT,
+                Instant::now() + MAX_ROUTED_TIMEOUT,
+                &mut BatchAttemptStats::default(),
                 |provider, _| {
                     calls.push(provider);
                     ready(if provider == Provider::Cloudflare {

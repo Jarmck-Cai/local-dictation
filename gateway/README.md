@@ -1,6 +1,6 @@
 # 轻述轻量听写与词库同步网关（`local-dictation-gateway`）
 
-网关独立版本为 **0.4.0**（Git 标签 `gateway-v0.4.0`）。本版增加可选的整段转写多线路回退。启用后，整段上传依次尝试 Cloudflare、预算内的 OpenAI 和 DeepSeek，并在同一 SQLite 数据库中记录用量。
+网关独立版本为 **0.5.0**（Git 标签 `gateway-v0.5.0`）。本版增加可选的内部转录对照试验，以及流式转录、整段转录和文字整理共用的 OpenAI 月度预算。
 
 面向 1–2 vCPU、1–2 GB 内存 Linux VPS（支持 `x86_64` 与 Ampere `aarch64`）的纯 Rust 单二进制网关服务：
 
@@ -39,7 +39,15 @@
 
 - 用测试实例和独立 SQLite 数据库启用此模式，填写本机私有服务配置中的 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`、`OPENAI_API_KEY` 和 `DEEPSEEK_API_KEY`。测试 Windows 整段路径时在该实例显式设置 `OPENAI_REALTIME_ASR_MODEL=`。
 - 使用 Cloudflare Workers Free 计划。网关按每次音频时长向上取整为秒，默认每天预留至多 12,000 秒（200 分钟），UTC 零点刷新。收到 Cloudflare 每日免费额度耗尽的错误码后，当天后续请求直接跳过该线路。此计数只覆盖使用同一网关数据库的流量。账户有其他 Workers AI 用量时，可用 `GATEWAY_CLOUDFLARE_DAILY_SECONDS` 下调本线路限额。 [Cloudflare 计费](https://developers.cloudflare.com/workers-ai/platform/pricing/)
-- OpenAI 整段回退默认累计预留最多 5,000 美分（50 美元），以 `gpt-transcribe` 每分钟 0.0045 美元计算，只覆盖这条回退线路。保留 SQLite 数据库即可跨重启继续计数，无定期重置。请求发出前预留费用；网络失败时也保留已预留金额，因为上游可能已经开始处理。`GATEWAY_OPENAI_BATCH_BUDGET_CENTS=0` 可跳过 OpenAI，用于验证 DeepSeek。DeepSeek 按服务方价格收费。 [OpenAI 计费](https://platform.openai.com/pricing/) [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/)
+- 未启用共享月度预算时，OpenAI 整段回退默认累计预留最多 5,000 美分（50 美元），以 `gpt-transcribe` 每分钟 0.0045 美元计算。保留 SQLite 数据库即可跨重启继续计数，无定期重置。`GATEWAY_OPENAI_BATCH_BUDGET_CENTS=0` 可跳过 OpenAI，用于验证 DeepSeek。DeepSeek 按服务方价格收费。 [OpenAI 计费](https://platform.openai.com/pricing/) [DeepSeek ASR](https://api-docs.deepseek.com/guides/asr/)
+
+### 内部转录试验与共享月度预算
+
+`GATEWAY_INTERNAL_ASR_TRIAL=1` 要求启用 `cloudflare_first`、OpenAI 流式识别和共享月度预算。它按已有设备令牌的标签分组。`desktop` 的每次 WebSocket 录音各有一半概率走 Cloudflare 优先的整段路径或 OpenAI 流式。`laptop` 固定选择 OpenAI 流式。Cloudflare 组在收到 `finish` 后发送整段音频。两组均沿用已有的回退机制，试验期间服务端关闭文字整理。
+
+`GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS=5000` 让网关使用同一份 SQLite 账本限制三条 OpenAI 路径，按 UTC 自然月计算，覆盖原整段回退累计限额。网关在发送付费请求或音频前预留估算费用。上游失败时也保留已预留金额。可配对设置 `GATEWAY_OPENAI_MONTHLY_OPENING_MONTH`（`YYYY-MM`）和 `GATEWAY_OPENAI_MONTHLY_OPENING_CENTS`，为指定月份带入已有支出或保留额度。统计范围为使用此数据库的网关流量。其他服务使用同一 OpenAI 项目的费用，仍需在服务商账单核对。
+
+试验的 `dictate_asr_trial` 日志记录设备标签、分组、分配路线、实际服务方、录音时长、识别用时、网关收到 `finish` 后的用时、结果和成本估算。日志适合按分组比较 P50、P95、成功率及回退率。客户端自动粘贴耗时需要在本机测量。试验日志不包含原音频、转录正文或令牌。
 
 ## 本机测试与跨架构静态编译
 

@@ -2,6 +2,8 @@
 
 pub mod auth;
 pub mod batch_asr;
+mod experiment;
+pub mod monthly_budget;
 pub mod policy;
 mod realtime;
 pub mod upstream;
@@ -40,6 +42,8 @@ pub struct GatewayConfig {
     pub openai_realtime_asr_model: Option<String>,
     pub openai_cleanup_model: Option<String>,
     pub batch_asr: Option<batch_asr::BatchAsrConfig>,
+    pub openai_monthly_budget: Option<monthly_budget::MonthlyBudget>,
+    pub internal_trial: bool,
     pub max_audio_bytes: usize,
     pub asr_timeout_ms: u64,
     pub cleanup_timeout_ms: u64,
@@ -73,10 +77,16 @@ impl GatewayConfig {
         let openai_realtime_asr_model = (!openai_realtime_asr_model.trim().is_empty())
             .then(|| openai_realtime_asr_model.trim().to_owned());
 
+        let internal_trial = match std::env::var("GATEWAY_INTERNAL_ASR_TRIAL").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0" | "") => false,
+            Ok("1") => true,
+            _ => return Err("GATEWAY_INTERNAL_ASR_TRIAL must be 0 or 1".into()),
+        };
         let openai_cleanup_model = std::env::var("OPENAI_CLEANUP_MODEL")
             .unwrap_or_else(|_| DEFAULT_OPENAI_CLEANUP_MODEL.to_string());
-        let openai_cleanup_model = (!openai_cleanup_model.trim().is_empty())
+        let openai_cleanup_model = (!internal_trial && !openai_cleanup_model.trim().is_empty())
             .then(|| openai_cleanup_model.trim().to_owned());
+        let openai_monthly_budget = monthly_budget::MonthlyBudget::from_env()?;
 
         let max_audio_bytes = std::env::var("GATEWAY_MAX_AUDIO_BYTES")
             .ok()
@@ -104,6 +114,8 @@ impl GatewayConfig {
             openai_realtime_asr_model,
             openai_cleanup_model,
             batch_asr: batch_asr::BatchAsrConfig::from_env()?,
+            openai_monthly_budget,
+            internal_trial,
             max_audio_bytes,
             asr_timeout_ms,
             cleanup_timeout_ms,
@@ -111,11 +123,49 @@ impl GatewayConfig {
         if let Some(batch_asr) = &config.batch_asr {
             batch_asr.validate_openai(&config)?;
         }
+        config.validate_trial_and_budget()?;
         Ok(config)
     }
 
+    fn validate_trial_and_budget(&self) -> Result<(), String> {
+        if self.internal_trial {
+            if self.openai_monthly_budget.is_none() {
+                return Err(
+                    "internal ASR trial requires GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS".into(),
+                );
+            }
+            if self.batch_asr.is_none()
+                || self.openai_api_key.is_none()
+                || self.openai_realtime_asr_model.is_none()
+            {
+                return Err(
+                    "internal ASR trial requires Cloudflare-first batch and OpenAI realtime".into(),
+                );
+            }
+        }
+        if self.openai_monthly_budget.is_some()
+            && (self.openai_api_key.is_none()
+                || self.openai_base_url.trim_end_matches('/') != DEFAULT_OPENAI_BASE_URL
+                || self.openai_asr_model != DEFAULT_OPENAI_ASR_MODEL
+                || self
+                    .openai_realtime_asr_model
+                    .as_deref()
+                    .is_some_and(|model| model != DEFAULT_OPENAI_REALTIME_ASR_MODEL)
+                || self
+                    .openai_cleanup_model
+                    .as_deref()
+                    .is_some_and(|model| model != DEFAULT_OPENAI_CLEANUP_MODEL))
+        {
+            return Err(
+                "the shared OpenAI budget requires the official API and the priced gateway models"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn cleanup_configured(&self) -> bool {
-        self.openai_api_key.is_some() && self.openai_cleanup_model.is_some()
+        !self.internal_trial && self.openai_api_key.is_some() && self.openai_cleanup_model.is_some()
     }
 
     pub fn batch_asr_configured(&self) -> bool {
@@ -139,6 +189,9 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: GatewayConfig, vocab: VocabularyStore) -> Result<Arc<Self>, String> {
+        if let Some(budget) = &config.openai_monthly_budget {
+            budget.apply_opening_spend(&vocab).map_err(str::to_owned)?;
+        }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -151,6 +204,13 @@ impl AppState {
             vocab,
             http,
         }))
+    }
+
+    pub(crate) fn reserve_openai(&self, micros: u64) -> Result<(), &'static str> {
+        match &self.config.openai_monthly_budget {
+            Some(budget) => budget.reserve(&self.vocab, micros),
+            None => Ok(()),
+        }
     }
 }
 
@@ -492,10 +552,10 @@ async fn handle_dictate(
                 code
             );
             ApiError {
-                status: if code == "asr_routed_pcm_wav_required" {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::BAD_GATEWAY
+                status: match code {
+                    "asr_routed_pcm_wav_required" => StatusCode::BAD_REQUEST,
+                    "openai_monthly_budget_exhausted" => StatusCode::TOO_MANY_REQUESTS,
+                    _ => StatusCode::BAD_GATEWAY,
                 },
                 code,
             }
@@ -618,6 +678,10 @@ impl DictateResponse {
             self.fallback_reason = Some("cleanup_payload_too_large".into());
             return;
         }
+        if !state.config.cleanup_configured() {
+            self.fallback_reason = Some("cleanup_not_configured".into());
+            return;
+        }
 
         let (Some(api_key), Some(model)) = (
             state.config.openai_api_key.as_ref(),
@@ -631,20 +695,25 @@ impl DictateResponse {
         let terms = state
             .vocab
             .select_cleanup_terms(&self.raw_text, hint_terms, 48);
-        let cleanup_result = upstream::cleanup_openai(
-            &state.http,
-            upstream::OpenAiCleanupRequest {
-                base_url: &state.config.openai_base_url,
-                api_key,
-                model,
-                raw: &self.raw_text,
-                strength,
-                natural_paragraphs,
-                terms: &terms,
-                max_budget_ms: state.config.cleanup_timeout_ms,
-            },
-        )
-        .await;
+        let reserve_budget = |micros| state.reserve_openai(micros);
+        let cleanup_result =
+            upstream::cleanup_openai(
+                &state.http,
+                upstream::OpenAiCleanupRequest {
+                    base_url: &state.config.openai_base_url,
+                    api_key,
+                    model,
+                    raw: &self.raw_text,
+                    strength,
+                    natural_paragraphs,
+                    terms: &terms,
+                    max_budget_ms: state.config.cleanup_timeout_ms,
+                    reserve_budget: state.config.openai_monthly_budget.as_ref().map(|_| {
+                        &reserve_budget as &(dyn Fn(u64) -> Result<(), &'static str> + Sync)
+                    }),
+                },
+            )
+            .await;
         self.cleanup_ms = cleanup_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
 
         match cleanup_result {
@@ -664,5 +733,123 @@ impl DictateResponse {
                 self.fallback_reason = Some(reason.into());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod monthly_gateway_tests {
+    use super::*;
+    use axum::routing::any;
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    #[tokio::test]
+    async fn exhausted_shared_budget_blocks_all_openai_egress() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let observed = Arc::clone(&calls);
+        let upstream = Router::new().fallback(any(move || async move {
+            observed.fetch_add(1, Ordering::Relaxed);
+            StatusCode::INTERNAL_SERVER_ERROR
+        }));
+        tokio::spawn(async move { axum::serve(upstream_listener, upstream).await.unwrap() });
+
+        let token = "qsgw_monthly_budget_test";
+        let registry = TokenRegistry::parse(&format!("desktop={token}")).unwrap();
+        let state = AppState::new(
+            GatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                db_path: ":memory:".into(),
+                tokens: registry,
+                openai_api_key: SecretString::new("fake-openai-key"),
+                openai_base_url: format!("http://{upstream_address}/v1"),
+                openai_asr_model: DEFAULT_OPENAI_ASR_MODEL.into(),
+                openai_realtime_asr_model: Some(DEFAULT_OPENAI_REALTIME_ASR_MODEL.into()),
+                openai_cleanup_model: Some(DEFAULT_OPENAI_CLEANUP_MODEL.into()),
+                batch_asr: None,
+                openai_monthly_budget: monthly_budget::MonthlyBudget::from_values(
+                    Some("0"),
+                    None,
+                    None,
+                )
+                .unwrap(),
+                internal_trial: false,
+                max_audio_bytes: DEFAULT_MAX_AUDIO_BYTES,
+                asr_timeout_ms: DEFAULT_ASR_TIMEOUT_MS,
+                cleanup_timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
+            },
+            VocabularyStore::open_in_memory().unwrap(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, build_router(state)).await.unwrap() });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let batch = http
+            .post(format!("http://{gateway_address}/v1/dictate"))
+            .bearer_auth(token)
+            .multipart(
+                reqwest::multipart::Form::new().part(
+                    "audio",
+                    reqwest::multipart::Part::bytes(experiment::pcm_to_wav(
+                        &[0x12, 0x00].repeat(2400),
+                    ))
+                    .file_name("synthetic.wav")
+                    .mime_str("audio/wav")
+                    .unwrap(),
+                ),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(batch.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let cleanup = http
+            .post(format!("http://{gateway_address}/v1/cleanup"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({"raw_text": "Synthetic input."}))
+            .send()
+            .await
+            .unwrap()
+            .json::<DictateResponse>()
+            .await
+            .unwrap();
+        assert_eq!(
+            cleanup.fallback_reason.as_deref(),
+            Some("openai_monthly_budget_exhausted")
+        );
+        assert_eq!(cleanup.formatted_text, cleanup.raw_text);
+
+        let mut request = format!("ws://{gateway_address}/v1/dictate/stream")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        socket
+            .send(Message::Text(r#"{"cleanup_enabled":false}"#.into()))
+            .await
+            .unwrap();
+        let ready = socket.next().await.unwrap().unwrap();
+        assert!(ready.to_text().unwrap().contains("ready"));
+        socket
+            .send(Message::Binary([1u8, 0].repeat(2400).into()))
+            .await
+            .unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(end
+            .to_text()
+            .unwrap()
+            .contains("openai_monthly_budget_exhausted"));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

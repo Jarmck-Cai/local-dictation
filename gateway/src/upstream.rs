@@ -374,6 +374,26 @@ fn token_limit(raw: &str) -> usize {
         .clamp(512, 8192)
 }
 
+fn openai_cleanup_cost(
+    instructions: &str,
+    raw: &str,
+    max_output_tokens: usize,
+) -> Result<u64, &'static str> {
+    // UTF-8 byte count bounds the content token count. Allow for the fixed
+    // system/user framing and stay within the Luna standard context price.
+    let input_tokens = instructions
+        .len()
+        .saturating_add(raw.len())
+        .saturating_add(128);
+    if input_tokens > 272_000 {
+        return Err("cleanup_budget_quote_too_large");
+    }
+    // Quote even cache writes at their $0.125/M rate and output at $0.50/M.
+    Ok((input_tokens.div_ceil(8) + max_output_tokens.div_ceil(2)) as u64)
+}
+
+pub type ReserveOpenAiBudget<'a> = dyn Fn(u64) -> Result<(), &'static str> + Sync + 'a;
+
 pub struct OpenAiCleanupRequest<'a> {
     pub base_url: &'a str,
     pub api_key: &'a SecretString,
@@ -383,6 +403,7 @@ pub struct OpenAiCleanupRequest<'a> {
     pub natural_paragraphs: bool,
     pub terms: &'a [String],
     pub max_budget_ms: u64,
+    pub reserve_budget: Option<&'a ReserveOpenAiBudget<'a>>,
 }
 
 pub async fn cleanup_openai(
@@ -398,16 +419,23 @@ pub async fn cleanup_openai(
         natural_paragraphs,
         terms,
         max_budget_ms,
+        reserve_budget,
     } = req;
     let budget_ms = policy::cleanup_budget_ms(raw, max_budget_ms);
-    let payload = json!({
+    let instructions = build_cleanup_system_prompt(strength, natural_paragraphs, terms);
+    let max_output_tokens = token_limit(raw);
+    let mut payload = json!({
         "model": model,
         "store": false,
         "reasoning": {"effort": "none"},
-        "max_output_tokens": token_limit(raw),
-        "instructions": build_cleanup_system_prompt(strength, natural_paragraphs, terms),
+        "max_output_tokens": max_output_tokens,
+        "instructions": &instructions,
         "input": [{"role": "user", "content": raw}],
     });
+    if let Some(reserve) = reserve_budget {
+        payload["service_tier"] = json!("default");
+        reserve(openai_cleanup_cost(&instructions, raw, max_output_tokens)?)?;
+    }
 
     let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
     let mut response = client
@@ -519,5 +547,80 @@ mod asr_tests {
         assert!(cloudflare_daily_limit(br#"{"errors":[{"code":3036}]}"#));
         assert!(!cloudflare_daily_limit(br#"{"errors":[{"code":3040}]}"#));
         assert!(!cloudflare_daily_limit(b"plain HTTP error"));
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn cleanup_cost_counts_utf8_bytes_and_ceil_prices_for_both_sides() {
+        assert_eq!(openai_cleanup_cost("语音稿", "A", 3), Ok(20));
+        assert_eq!(
+            openai_cleanup_cost("语音", &"A".repeat(272_000), 3),
+            Err("cleanup_budget_quote_too_large")
+        );
+    }
+
+    #[tokio::test]
+    async fn budgeted_cleanup_reserves_the_outgoing_request_before_upload() {
+        const RAW: &str = "测试原始转录。";
+        let reserved = Arc::new(AtomicU64::new(0));
+        let upstream_reservation = Arc::clone(&reserved);
+        let app = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let already_reserved = upstream_reservation.load(Ordering::SeqCst);
+                async move {
+                    assert_eq!(body["service_tier"], "default");
+                    assert_eq!(body["max_output_tokens"], 512);
+                    assert_eq!(body["input"][0]["content"], RAW);
+                    let instructions = body["instructions"].as_str().unwrap();
+                    assert!(instructions.contains("测试词"));
+                    let quoted_input =
+                        ((instructions.len() + RAW.len() + 128) * 125).div_ceil(1000);
+                    assert_eq!(already_reserved, quoted_input as u64 + 256);
+                    axum::Json(json!({
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": RAW}]
+                        }],
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reserve = |micros| {
+            reserved.fetch_add(micros, Ordering::SeqCst);
+            Ok(())
+        };
+
+        let result = cleanup_openai(
+            &reqwest::Client::new(),
+            OpenAiCleanupRequest {
+                base_url: &base_url,
+                api_key: &SecretString::new("test-key").unwrap(),
+                model: "gpt-6-luna",
+                raw: RAW,
+                strength: CleanupStrength::Light,
+                natural_paragraphs: true,
+                terms: &["测试词".to_owned()],
+                max_budget_ms: 5_000,
+                reserve_budget: Some(&reserve),
+            },
+        )
+        .await;
+        server.abort();
+        assert_eq!(result, Ok(RAW.to_owned()));
     }
 }
