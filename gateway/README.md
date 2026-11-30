@@ -1,9 +1,11 @@
 # 轻述轻量听写与词库同步网关（`local-dictation-gateway`）
 
+网关独立版本为 **0.4.0**（Git 标签 `gateway-v0.4.0`）。本版增加可选的整段转写多线路回退。启用后，整段上传依次尝试 Cloudflare、预算内的 OpenAI 和 DeepSeek，并在同一 SQLite 数据库中记录用量。
+
 面向 1–2 vCPU、1–2 GB 内存 Linux VPS（支持 `x86_64` 与 Ampere `aarch64`）的纯 Rust 单二进制网关服务：
 
 - **分设备鉴权**。`OPENAI_API_KEY` 只保存在 VPS 的 `/etc/local-dictation-gateway/gateway.env`（`0600`）。客户端使用各自的 `Bearer` 访问令牌，可按设备独立吊销。
-- **实时识别与旧版兼容**：普通听写可边录边由网关转发给 OpenAI `gpt-live-transcribe`。整段上传继续使用 `/v1/audio/transcriptions`（默认 `gpt-transcribe`）。网关在内存中处理音频。
+- **实时识别与整段回退**。普通听写可边录边由网关转发给 OpenAI `gpt-live-transcribe`。整段上传默认使用 OpenAI `gpt-transcribe`，也可启用多线路回退。网关在内存中处理音频。
 - **按需云端整理**。网关收到本次听写的明确请求后，将转录文字和相关术语发送至 OpenAI Responses API。默认模型是 `gpt-6-luna`，请求设置 `store: false` 和 `reasoning.effort: none`。整理超时、输出不完整或改动受保护内容时，返回原始转录。 [GPT-6 Luna 模型](https://developers.openai.com/api/docs/models/gpt-6-luna) [Responses API](https://developers.openai.com/api/reference/resources/responses/methods/create)
 - **多端 SQLite 词库同步**：内置 `rusqlite`（`bundled`，零宿主机动态库依赖）维护用户已确认词条、手动词与高频/点赞技术词，支持跨设备去重合并与 `since_revision` 增量同步。
 
