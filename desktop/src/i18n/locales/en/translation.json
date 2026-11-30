@@ -19,6 +19,41 @@
     "about": "About"
   },
   "onboarding": {
+    "mac": {
+      "trial": {
+        "title": "Try dictation",
+        "description": "Say a short sentence. Recognition runs on this Mac and the result appears here.",
+        "try": "Try the shortcut",
+        "retry": "Try again",
+        "cancel": "Cancel test",
+        "activation": {
+          "toggle": "Press the shortcut to start, then press it again to stop.",
+          "push_to_talk": "Hold the shortcut while speaking, then release it.",
+          "hold_or_toggle": "Hold the shortcut while speaking, then release it. You can also tap to start and tap again to stop."
+        },
+        "phase": {
+          "arming": "Starting the microphone…",
+          "recording": "Listening…",
+          "recognizing": "Recognizing speech on this Mac…",
+          "done": "Your shortcut worked.",
+          "empty": "No speech was recognized. Try again.",
+          "failed": "Couldn’t finish the test. Check the microphone or try again.",
+          "cancelled": "Test cancelled.",
+          "closed": "Test closed."
+        }
+      },
+      "title": "Set up Local Dictation",
+      "intro": "Give Local Dictation access and choose the key you’ll use to speak instead of type.",
+      "shortcut": "Choose your dictation shortcut",
+      "finish": "Start using Local Dictation",
+      "back": "Back to permissions",
+      "next": "Continue to shortcut",
+      "later": "Set up later",
+      "resume": "Resume first-time setup",
+      "attention": "A dictation permission or input feature needs attention.",
+      "openPermissions": "Review permissions",
+      "saveFailed": "Setup progress could not be saved. You can continue using Local Dictation."
+    },
     "subtitle": "To get started, choose a transcription model",
     "existingModelsTitle": "Compatible Models",
     "downloadModelsTitle": "Available to Download",
@@ -113,6 +148,21 @@
       "macAccessibilityHelp": "Light Dictation uses Accessibility to catch global shortcuts and paste transcripts into the active app.",
       "macMicrophoneHelp": "Allow microphone access to record dictation and your side of a meeting.",
       "macInputFailed": "Input setup is incomplete. Check Accessibility access, try a different shortcut, or quit and reopen the app.",
+      "macRequired": "Permission required",
+      "macRecover": "If access already appears enabled, check that System Settings lists this copy of Local Dictation. Remove the old entry, add this app, and check again. If it still isn't ready, reopen the app.",
+      "revealApp": "Show Local Dictation in Finder",
+      "relaunch": "Reopen Local Dictation",
+      "shortcuts": {
+        "waiting": "Shortcut setup is pending.",
+        "ready": "Dictation shortcut is ready.",
+        "backend_failed": "The keyboard listener couldn't start. Check access and retry.",
+        "binding_failed": "The dictation shortcut couldn't be registered. Try a different shortcut."
+      },
+      "paste": {
+        "waiting": "Automatic paste setup is pending.",
+        "ready": "Automatic paste is ready.",
+        "failed": "Automatic paste couldn't start. Recheck permissions or reopen the app."
+      },
       "recheck": "Check Again",
       "grant": "Grant Permission",
       "granted": "Granted",

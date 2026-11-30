@@ -1,4 +1,3 @@
-use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
 use crate::recording_gate::{RecordingGate, RecordingPermit};
 use crate::settings::ShortcutActivation;
@@ -913,6 +912,16 @@ impl TranscriptionCoordinator {
                         {
                             let recording_id = state.recording_id;
                             crate::utils::cancel_current_operation(&app);
+                            #[cfg(target_os = "macos")]
+                            if let Stage::Recording(binding) = &state.stage {
+                                if let Some(token) =
+                                    crate::mac_onboarding::trial::binding_token(binding)
+                                {
+                                    crate::mac_onboarding::trial::finish(
+                                        &app, token, "failed", None,
+                                    );
+                                }
+                            }
                             capture.cancel_completed(&mut state, recording_id, true,
                                 |state, capture, effect| run_effect(&app, state, capture, effect),
                                 || app.state::<Arc<crate::managers::transcription::TranscriptionManager>>()
@@ -1219,7 +1228,7 @@ fn run_effect(
 /// Execute a start effect; returns whether recording actually began, so the
 /// state machine can roll back its optimistic transition on failure.
 fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
-    let Some(action) = ACTION_MAP.get(binding_id) else {
+    let Some(action) = crate::actions::transcribe_action(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return false;
     };
@@ -1234,7 +1243,7 @@ fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
 }
 
 fn stop(app: &AppHandle, binding_id: &str, hotkey_string: &str) {
-    let Some(action) = ACTION_MAP.get(binding_id) else {
+    let Some(action) = crate::actions::transcribe_action(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return;
     };

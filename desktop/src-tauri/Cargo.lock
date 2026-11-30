@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "handy"
-version = "0.1.14"
+version = "0.1.15-beta.1"
 dependencies = [
  "anyhow",
  "cc",

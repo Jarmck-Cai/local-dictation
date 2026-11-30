@@ -1565,6 +1565,11 @@ impl TranscriptionManager {
         self.transcribe_inner(audio, TranscriptionPurpose::Dictation)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn transcribe_onboarding(&self, audio: Vec<f32>) -> Result<String> {
+        self.transcribe_inner(audio, TranscriptionPurpose::Onboarding)
+    }
+
     /// Prepare the selected local model and recognize one meeting utterance
     /// through the shared SenseVoice session.
     /// Personal corrections, filler removal and translation never affect this
@@ -1612,6 +1617,21 @@ impl TranscriptionManager {
         // Immediate cleanup after the previous utterance may have no cached
         // model. `initiate_model_load()` is a cheap no-op when already warm;
         // the batch lease protects its result from conditional idle cleanup.
+        #[cfg(target_os = "macos")]
+        if purpose == TranscriptionPurpose::Onboarding {
+            let selected = get_settings(&self.app_handle).selected_model;
+            let model = if self.model_manager.get_model_path(&selected).is_ok() {
+                selected.as_str()
+            } else {
+                "sense-voice-int8"
+            };
+            if self.get_current_model().as_deref() != Some(model) {
+                self.load_model(model)?;
+            }
+        } else {
+            self.initiate_model_load();
+        }
+        #[cfg(not(target_os = "macos"))]
         self.initiate_model_load();
 
         // Check if model is loaded, if not try to load it
@@ -1992,9 +2012,9 @@ impl TranscriptionManager {
 
         if final_result.is_empty() {
             info!("Transcription result is empty");
-        } else if purpose == TranscriptionPurpose::Meeting {
+        } else if purpose != TranscriptionPurpose::Dictation {
             info!(
-                "Meeting transcription produced {} characters",
+                "Local transcription produced {} characters",
                 final_result.chars().count()
             );
         } else {
@@ -2248,6 +2268,8 @@ fn transcribe_cpp_run_plan(
 enum TranscriptionPurpose {
     Dictation,
     Meeting,
+    #[cfg(target_os = "macos")]
+    Onboarding,
 }
 
 fn defer_immediate_unload(
@@ -2263,7 +2285,7 @@ fn settings_for_transcription(
     purpose: TranscriptionPurpose,
 ) -> AppSettings {
     let mut effective = settings.clone();
-    if purpose == TranscriptionPurpose::Meeting {
+    if purpose != TranscriptionPurpose::Dictation {
         effective.custom_words.clear();
         effective.custom_filler_words = None;
         effective.filler_word_removal_enabled = false;

@@ -173,6 +173,17 @@ pub(crate) async fn process_with_session(
 
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        #[cfg(target_os = "macos")]
+        let trial_token = crate::mac_onboarding::trial::binding_token(binding_id);
+        #[cfg(target_os = "macos")]
+        if !crate::mac_onboarding::trial::claim_start(app, trial_token) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        let is_trial = trial_token.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let is_trial = false;
+
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
         if let Ok(mut sessions) = CLEANUP_SESSIONS.lock() {
@@ -184,15 +195,23 @@ impl ShortcutAction for TranscribeAction {
 
         // Freeze the upload route, model, timeout and credential before opening
         // the microphone; never re-read them in the async transcription path.
-        let cleanup_session = dictation_cleanup::capture_session(app);
-        let mut gateway_session = crate::cloud_gateway::capture_session(app, &cleanup_session);
+        let (cleanup_session, mut gateway_session) = if is_trial {
+            (
+                CleanupSession::unavailable(),
+                crate::cloud_gateway::GatewaySession::inactive(),
+            )
+        } else {
+            let cleanup = dictation_cleanup::capture_session(app);
+            let gateway = crate::cloud_gateway::capture_session(app, &cleanup);
+            (cleanup, gateway)
+        };
         let use_cloud_gateway = gateway_session.is_active();
 
         // In `cloud_first` mode with a configured gateway, keep local SenseVoice
         // at 0 MB resident memory during normal recording; it will be lazy-loaded
         // from disk only if the gateway call fails after key release.
         let kickoff_started = Instant::now();
-        if !use_cloud_gateway {
+        if !is_trial && !use_cloud_gateway {
             tm.initiate_model_load();
         }
         let rm_clone = Arc::clone(&rm);
@@ -204,7 +223,7 @@ impl ShortcutAction for TranscribeAction {
         let kickoff_elapsed = kickoff_started.elapsed();
 
         // Don't open the mic in pure local mode if nothing can transcribe it.
-        if !use_cloud_gateway && !tm.is_model_loaded() {
+        if !is_trial && !use_cloud_gateway && !tm.is_model_loaded() {
             let selected_model = get_settings(app).selected_model;
             if let Err(e) = app
                 .state::<Arc<ModelManager>>()
@@ -231,7 +250,8 @@ impl ShortcutAction for TranscribeAction {
 
         // Local live overlays follow the selected local model capability.
         // Cloud dictation streams through the gateway without live pasting.
-        let model_supports_streaming = !use_cloud_gateway
+        let model_supports_streaming = !is_trial
+            && !use_cloud_gateway
             && selected_model_info
                 .as_ref()
                 .map(|m| m.supports_streaming)
@@ -255,12 +275,15 @@ impl ShortcutAction for TranscribeAction {
         // doesn't stream (or whose capability is not known yet) gets the compact
         // pill instead of an oversized transparent live window.
         let overlay_started = Instant::now();
-        match settings.overlay_style {
-            OverlayStyle::Live if model_supports_streaming => utils::show_streaming_overlay(app),
-            // Register the task even when its indicator is disabled. The
-            // overlay renderer applies the visibility preference separately.
-            OverlayStyle::Live | OverlayStyle::Minimal | OverlayStyle::None => {
-                show_recording_overlay(app)
+        if !is_trial {
+            match settings.overlay_style {
+                OverlayStyle::Live if model_supports_streaming => {
+                    utils::show_streaming_overlay(app)
+                }
+                // Register the task even when its indicator is disabled.
+                OverlayStyle::Live | OverlayStyle::Minimal | OverlayStyle::None => {
+                    show_recording_overlay(app)
+                }
             }
         }
         // Everything above runs before capture can begin, so each span here is
@@ -282,9 +305,15 @@ impl ShortcutAction for TranscribeAction {
         }
         let mut recording_error: Option<String> = None;
         let recording_start_time = Instant::now();
+        #[cfg(target_os = "macos")]
+        if let Some(token) = trial_token {
+            crate::mac_onboarding::trial::emit(app, token, "arming", None);
+        }
         match rm.try_start_recording(&binding_id, vad_policy) {
             Ok(readiness) => {
-                crate::vocabulary::clear_recent_corrections(app);
+                if !is_trial {
+                    crate::vocabulary::clear_recent_corrections(app);
+                }
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
@@ -319,7 +348,20 @@ impl ShortcutAction for TranscribeAction {
                     }
 
                     debug!("Microphone is receiving samples; recording is ready");
-                    utils::emit_recording_ready(&app_clone);
+                    #[cfg(target_os = "macos")]
+                    if let Some(token) = trial_token {
+                        if crate::mac_onboarding::trial::listening(token) {
+                            crate::mac_onboarding::trial::emit(
+                                &app_clone,
+                                token,
+                                "recording",
+                                None,
+                            );
+                        }
+                    }
+                    if !is_trial {
+                        utils::emit_recording_ready(&app_clone);
+                    }
 
                     // The start chime is a readiness cue, so it must follow the
                     // first real input callback rather than Stream::play() or a
@@ -342,6 +384,10 @@ impl ShortcutAction for TranscribeAction {
         if recording_error.is_none() {
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
+            #[cfg(target_os = "macos")]
+            if let Some(token) = trial_token {
+                crate::mac_onboarding::trial::started(app, token);
+            }
         } else {
             if let Ok(mut sessions) = CLEANUP_SESSIONS.lock() {
                 sessions.remove(&binding_id);
@@ -351,6 +397,11 @@ impl ShortcutAction for TranscribeAction {
             tm.cancel_stream();
             utils::hide_recording_overlay(app);
             set_tray_state(app, TrayIconState::Idle);
+            #[cfg(target_os = "macos")]
+            if let Some(token) = trial_token {
+                crate::mac_onboarding::trial::start_failed(app, token);
+                return;
+            }
             if let Some(err) = recording_error {
                 let error_type = if is_microphone_access_denied(&err) {
                     "microphone_permission_denied"
@@ -420,6 +471,39 @@ impl ShortcutAction for TranscribeAction {
         let ah = app.clone();
         let rm = Arc::clone(&app.state::<Arc<AudioRecordingManager>>());
         let tm = Arc::clone(&app.state::<Arc<TranscriptionManager>>());
+        #[cfg(target_os = "macos")]
+        if let Some(token) = crate::mac_onboarding::trial::binding_token(binding_id) {
+            let binding_id = binding_id.to_string();
+            set_tray_state(app, TrayIconState::Transcribing);
+            crate::mac_onboarding::trial::emit(app, token, "recognizing", None);
+            tauri::async_runtime::spawn(async move {
+                let _guard = FinishGuard(ah.clone(), Arc::clone(&tm), recording_id);
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let samples = rm.stop_recording(&binding_id, cancel_generation);
+                    if rm.was_cancelled_since(cancel_generation)
+                        || !crate::mac_onboarding::trial::running(token)
+                    {
+                        return Ok(None);
+                    }
+                    let Some(samples) = samples.filter(|audio| !audio.is_empty()) else {
+                        return Ok(Some(String::new()));
+                    };
+                    tm.transcribe_onboarding(samples).map(Some)
+                })
+                .await;
+                set_tray_state(&ah, TrayIconState::Idle);
+                use crate::mac_onboarding::trial::finish;
+                match result {
+                    Ok(Ok(Some(text))) if text.trim().is_empty() => {
+                        finish(&ah, token, "empty", None)
+                    }
+                    Ok(Ok(Some(text))) => finish(&ah, token, "done", Some(text)),
+                    Ok(Ok(None)) => finish(&ah, token, "cancelled", None),
+                    _ => finish(&ah, token, "failed", None),
+                }
+            });
+            return;
+        }
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
         set_tray_state(app, TrayIconState::Transcribing);
@@ -856,6 +940,15 @@ struct CancelAction;
 
 impl ShortcutAction for CancelAction {
     fn start(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        #[cfg(target_os = "macos")]
+        if let Some(token) = crate::mac_onboarding::trial::token() {
+            if crate::mac_onboarding::trial::running(token) {
+                crate::mac_onboarding::trial::close(app, token);
+                crate::mac_onboarding::trial::emit(app, token, "cancelled", None);
+            }
+            return;
+        }
+
         // stop() takes the session before beginning processing. Only a session
         // still owned by an active recording needs its own cancellation row;
         // the processing task records its cancellation otherwise.
@@ -944,6 +1037,14 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
     );
     map
 });
+
+pub(crate) fn transcribe_action(binding_id: &str) -> Option<&'static Arc<dyn ShortcutAction>> {
+    #[cfg(target_os = "macos")]
+    if crate::mac_onboarding::trial::binding_token(binding_id).is_some() {
+        return ACTION_MAP.get("transcribe");
+    }
+    ACTION_MAP.get(binding_id)
+}
 
 /// Share the shortcut cancellation lifecycle with explicit user UI/CLI actions.
 pub fn cancel_user_operation(app: &AppHandle) {

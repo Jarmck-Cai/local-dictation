@@ -540,9 +540,17 @@ pub fn start_handy_keys_recording(app: AppHandle, binding_id: String) -> Result<
         return Err("secure-input-active".into());
     }
 
+    #[cfg(target_os = "macos")]
+    if !crate::input::macos_accessibility_granted() {
+        return Err("accessibility_permission_required".into());
+    }
     let state = app
         .try_state::<HandyKeysState>()
-        .ok_or("HandyKeysState not initialized")?;
+        .ok_or(if cfg!(target_os = "macos") {
+            "shortcut_backend_unavailable"
+        } else {
+            "HandyKeysState not initialized"
+        })?;
 
     // Suspend every registered shortcut so a combo that overlaps an existing
     // binding can't fire it (or have its keys swallowed) mid-capture.

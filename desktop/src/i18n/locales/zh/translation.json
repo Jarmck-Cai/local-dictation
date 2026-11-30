@@ -19,6 +19,41 @@
     "about": "关于"
   },
   "onboarding": {
+    "mac": {
+      "trial": {
+        "title": "试说一句",
+        "description": "说一句简短的话。轻述在本机识别，文字会显示在这里。",
+        "try": "试用快捷键",
+        "retry": "再试一次",
+        "cancel": "取消试用",
+        "activation": {
+          "toggle": "按一下快捷键开始，再按一下结束。",
+          "push_to_talk": "按住快捷键说话，松开后结束。",
+          "hold_or_toggle": "可以按住说话后松开，也可以点按开始，再按一次结束。"
+        },
+        "phase": {
+          "arming": "正在启动麦克风…",
+          "recording": "正在听…",
+          "recognizing": "正在本机识别…",
+          "done": "快捷键测试成功。",
+          "empty": "没有识别到语音，请再试一次。",
+          "failed": "试用未完成，请检查麦克风或重试。",
+          "cancelled": "已取消试用。",
+          "closed": "已关闭试用。"
+        }
+      },
+      "title": "设置轻述",
+      "intro": "授权并选好快捷键，就可以用说话代替打字。",
+      "shortcut": "设置听写快捷键",
+      "finish": "开始使用轻述",
+      "back": "返回权限设置",
+      "next": "继续设置快捷键",
+      "later": "稍后设置",
+      "resume": "继续首次设置",
+      "attention": "有一项听写权限或输入功能需要处理。",
+      "openPermissions": "查看权限",
+      "saveFailed": "无法保存引导进度。你仍可继续使用轻述。"
+    },
     "subtitle": "请选择一个转录模型以开始使用",
     "existingModelsTitle": "兼容的模型",
     "downloadModelsTitle": "可供下载",
@@ -113,6 +148,21 @@
       "macAccessibilityHelp": "轻述使用辅助功能监听全局快捷键，并把转录文字粘贴到当前应用。",
       "macMicrophoneHelp": "轻述需要麦克风权限来录制听写和会议中的本机发言。",
       "macInputFailed": "快捷键或自动粘贴初始化未完成。请检查辅助功能权限、尝试更换快捷键，或退出轻述后重新打开。",
+      "macRequired": "需要授权",
+      "macRecover": "如果系统设置显示已授权，请核对是否选中了正在运行的轻述。可移除旧条目，添加当前副本后重新检测。如果仍未就绪，请重新打开轻述。",
+      "revealApp": "在 Finder 中显示轻述",
+      "relaunch": "重新打开轻述",
+      "shortcuts": {
+        "waiting": "等待初始化听写快捷键。",
+        "ready": "听写快捷键已就绪。",
+        "backend_failed": "无法启动键盘监听，请检查权限后重试。",
+        "binding_failed": "无法注册听写快捷键，请尝试其他键位。"
+      },
+      "paste": {
+        "waiting": "等待初始化自动粘贴。",
+        "ready": "自动粘贴已就绪。",
+        "failed": "无法启动自动粘贴，请重新检测权限或重开轻述。"
+      },
       "recheck": "重新检测",
       "grant": "授予权限",
       "granted": "已授予",

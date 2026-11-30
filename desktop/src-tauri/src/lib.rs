@@ -19,6 +19,7 @@ mod input;
 #[cfg(target_os = "macos")]
 mod keychain;
 mod llm_client;
+mod mac_onboarding;
 mod managers;
 mod manual_paste;
 mod meetings;
@@ -161,13 +162,14 @@ fn apply_startup_activation_policy(app: &mut tauri::App, headless_mode: bool) {
         return;
     }
 
+    crate::mac_onboarding::initialize(app.handle());
     let cli_args = app.state::<CliArgs>().inner().clone();
     let settings = settings::get_settings(app.handle());
 
     let should_hide = settings.start_hidden || cli_args.start_hidden;
     let tray_available = settings.show_tray_icon && !cli_args.no_tray;
 
-    if should_hide && tray_available {
+    if should_hide && tray_available && !crate::mac_onboarding::in_progress(app.handle()) {
         log::info!("Starting hidden with tray available: launching as Accessory (no Dock icon)");
         app.set_activation_policy(tauri::ActivationPolicy::Accessory);
     }
@@ -819,6 +821,11 @@ pub fn run(cli_args: CliArgs) {
             commands::initialize_enigo,
             commands::initialize_shortcuts,
             commands::open_dictation_privacy_settings,
+            commands::reveal_dictation_app,
+            mac_onboarding::get_mac_onboarding,
+            mac_onboarding::set_mac_onboarding,
+            mac_onboarding::arm_mac_onboarding_trial,
+            mac_onboarding::close_mac_onboarding_trial,
             commands::models::get_available_models,
             commands::models::get_model_info,
             commands::models::download_model,
@@ -1200,6 +1207,8 @@ pub fn run(cli_args: CliArgs) {
             // But if permission onboarding is required, always show the window.
             let should_hide = settings.start_hidden || cli_args.start_hidden;
             let should_force_show = should_force_show_permissions_window(&app_handle);
+            #[cfg(target_os = "macos")]
+            let should_force_show = should_force_show || crate::mac_onboarding::in_progress(&app_handle);
 
             // If start_hidden but tray is disabled, we must show the window
             // anyway. Without a tray icon, the dock is the only way back in.
@@ -1213,6 +1222,10 @@ pub fn run(cli_args: CliArgs) {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
+                #[cfg(target_os = "macos")]
+                if window.label() == "main" {
+                    mac_onboarding::trial::leave_window(window.app_handle());
+                }
                 api.prevent_close();
                 let _res = window.hide();
 
@@ -1232,6 +1245,10 @@ pub fn run(cli_args: CliArgs) {
                     }
                     // No tray: keep the dock icon visible so the user can reopen
                 }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::Focused(false) if window.label() == "main" => {
+                mac_onboarding::trial::leave_window(window.app_handle());
             }
             tauri::WindowEvent::ThemeChanged(theme) => {
                 log::info!("Theme changed to: {:?}", theme);

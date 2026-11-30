@@ -21,8 +21,8 @@ import { AppLanguageSelector } from "../AppLanguageSelector";
 import { ThemeSelector } from "../ThemeSelector";
 
 export const GeneralSettings = ({
-  openGateway = false,
-}: { openGateway?: boolean } = {}) => {
+  macShortcutDisabled = false,
+}: { macShortcutDisabled?: boolean } = {}) => {
   const { t } = useTranslation();
   const gateway = useCloudGatewaySettings();
   const cleanup = useDictationCleanupSettings();
@@ -31,6 +31,7 @@ export const GeneralSettings = ({
       <SettingsGroup title={t("dictation.settingsTitle")}>
         <ShortcutInput
           shortcutId="transcribe"
+          disabled={macShortcutDisabled}
           descriptionMode="inline"
           grouped
         />
@@ -38,7 +39,7 @@ export const GeneralSettings = ({
       </SettingsGroup>
       <RecognitionModeSettings settings={gateway} />
       <DictationCleanup settings={cleanup} />
-      <CloudGatewaySettings settings={gateway} openOnSetup={openGateway} />
+      <CloudGatewaySettings settings={gateway} openOnSetup={false} />
       <SenseVoiceModel />
       <SettingsGroup title={t("settings.general.shortcut.title")}>
         <ShortcutInput shortcutId="cancel" grouped />

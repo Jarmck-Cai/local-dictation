@@ -60,6 +60,9 @@ pub fn init_shortcuts(app: &AppHandle) {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn init_macos_shortcuts(app: &AppHandle) -> Result<(), String> {
+    if SHORTCUTS_SUSPENDED.load(Ordering::SeqCst) {
+        return Err("shortcut_capture_active".into());
+    }
     // Preserve the configured backend. A failed registration can be retried
     // after an authorization change or after editing the binding.
     match settings::get_settings(app).keyboard_implementation {

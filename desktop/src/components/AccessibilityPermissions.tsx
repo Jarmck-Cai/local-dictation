@@ -1,128 +1,48 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { relaunch } from "@tauri-apps/plugin-process";
 import { useTranslation } from "react-i18next";
 import {
-  checkAccessibilityPermission,
-  checkMicrophonePermission,
   requestAccessibilityPermission,
   requestMicrophonePermission,
 } from "tauri-plugin-macos-permissions-api";
 import { commands } from "@/bindings";
-import { useSettingsStore } from "@/stores/settingsStore";
+import type { useMacInputStatus } from "@/hooks/useMacInputStatus";
 import { Button } from "./ui/Button";
 
-type Permission = "accessibility" | "microphone";
-type Access = "granted" | "required" | "unknown";
+export type MacInput = ReturnType<typeof useMacInputStatus>;
+const permissions = ["microphone", "accessibility"] as const;
 
-const permissions: readonly Permission[] = ["microphone", "accessibility"];
-
-export default function AccessibilityPermissions() {
+export default function AccessibilityPermissions({
+  input: { status, checking, recheck },
+}: {
+  input: MacInput;
+}) {
   const { t } = useTranslation();
-  const refreshAudioDevices = useSettingsStore(
-    (state) => state.refreshAudioDevices,
-  );
-  const [access, setAccess] = useState<Record<Permission, Access> | null>(null);
-  const [startupFailed, setStartupFailed] = useState(false);
   const [actionFailed, setActionFailed] = useState(false);
-  const [checking, setChecking] = useState(false);
-  const pendingCheck = useRef(false);
-  const hadMicrophone = useRef(false);
+  const [openedAccessibility, setOpenedAccessibility] = useState(false);
 
-  const recheck = useCallback(async () => {
-    if (pendingCheck.current) return;
-    pendingCheck.current = true;
-    setChecking(true);
-    const [accessibility, microphone] = await Promise.allSettled([
-      checkAccessibilityPermission(),
-      checkMicrophonePermission(),
-    ]);
-    const result = (permission: PromiseSettledResult<boolean>): Access =>
-      permission.status === "rejected"
-        ? "unknown"
-        : permission.value
-          ? "granted"
-          : "required";
-    const checked = {
-      accessibility: result(accessibility),
-      microphone: result(microphone),
-    };
-    setAccess(checked);
-
-    try {
-      if (checked.accessibility === "granted") {
-        const results = await Promise.allSettled([
-          commands.initializeEnigo(),
-          commands.initializeShortcuts(),
-        ]);
-        setStartupFailed(
-          results.some(
-            (call) => call.status !== "fulfilled" || call.value.status !== "ok",
-          ),
-        );
-      } else {
-        setStartupFailed(false);
-      }
-      if (checked.microphone === "granted" && !hadMicrophone.current) {
-        void refreshAudioDevices();
-      }
-      hadMicrophone.current = checked.microphone === "granted";
-    } finally {
-      setChecking(false);
-      pendingCheck.current = false;
-    }
-  }, [refreshAudioDevices]);
-
-  useEffect(() => {
-    void recheck();
-    const onFocus = () => void recheck();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [recheck]);
-
-  const openSettings = async (permission: Permission) => {
+  const act = async (action: () => Promise<unknown>) => {
     setActionFailed(false);
     try {
-      const result = await commands.openDictationPrivacySettings(permission);
-      if (result.status !== "ok") setActionFailed(true);
+      await action();
     } catch {
       setActionFailed(true);
     }
   };
-
-  const request = async (permission: Permission) => {
-    setActionFailed(false);
-    try {
-      if (permission === "microphone") await requestMicrophonePermission();
-      else await requestAccessibilityPermission();
-      await recheck();
-    } catch {
-      setActionFailed(true);
-    }
-  };
-
-  if (
-    !access ||
-    (!startupFailed &&
-      permissions.every((permission) => access[permission] === "granted"))
-  ) {
-    return null;
-  }
 
   return (
-    <section
-      aria-labelledby="mac-permission-title"
-      className="qs-page mb-5 rounded-lg border border-warning/25 bg-warning/10 p-4 space-y-3"
-    >
-      <h2 id="mac-permission-title" className="text-sm font-semibold">
+    <section aria-labelledby="mac-permission-title" className="space-y-4">
+      <h2 id="mac-permission-title" className="text-base font-semibold">
         {t("onboarding.permissions.title")}
       </h2>
       {permissions.map((permission) => (
-        <div key={permission} className="space-y-1.5">
-          <h3 className="text-sm font-medium">
-            {t(
-              permission === "microphone"
-                ? "onboarding.permissions.microphone.title"
-                : "onboarding.permissions.accessibility.title",
-            )}
+        <div
+          key={permission}
+          className="rounded-lg border border-mid-gray/20 p-4 space-y-2"
+        >
+          <h3 className="text-sm font-semibold">
+            {t(`onboarding.permissions.${permission}.title`)}
           </h3>
           <p className="text-xs text-text/70">
             {t(
@@ -131,22 +51,49 @@ export default function AccessibilityPermissions() {
                 : "onboarding.permissions.macMicrophoneHelp",
             )}
           </p>
-          {access[permission] === "granted" ? (
-            <p className="text-xs">{t("onboarding.permissions.granted")}</p>
-          ) : (
+          <p role="status" className="text-xs font-medium">
+            {t(
+              !status
+                ? "common.loading"
+                : status[permission] === "granted"
+                  ? "onboarding.permissions.granted"
+                  : status[permission] === "required"
+                    ? "onboarding.permissions.macRequired"
+                    : "onboarding.permissions.errors.checkFailed",
+            )}
+          </p>
+          {status?.[permission] !== "granted" && (
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="secondary"
                 size="sm"
                 disabled={checking}
-                onClick={() => void request(permission)}
+                onClick={() =>
+                  void act(async () => {
+                    if (permission === "microphone")
+                      await requestMicrophonePermission();
+                    else {
+                      await requestAccessibilityPermission();
+                      setOpenedAccessibility(true);
+                    }
+                    await recheck();
+                  })
+                }
               >
                 {t("onboarding.permissions.grant")}
               </Button>
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void openSettings(permission)}
+                onClick={() =>
+                  void act(async () => {
+                    const result =
+                      await commands.openDictationPrivacySettings(permission);
+                    if (result.status !== "ok") throw new Error(result.error);
+                    if (permission === "accessibility")
+                      setOpenedAccessibility(true);
+                  })
+                }
               >
                 {t("accessibility.openSettings")}
               </Button>
@@ -154,16 +101,38 @@ export default function AccessibilityPermissions() {
           )}
         </div>
       ))}
-      {permissions.some((permission) => access[permission] === "unknown") && (
-        <p role="alert" className="text-xs">
-          {t("onboarding.permissions.errors.checkFailed")}
-        </p>
+      {status?.accessibility === "granted" && (
+        <ul className="space-y-1 text-sm" aria-live="polite">
+          <li>{t(`onboarding.permissions.shortcuts.${status.shortcuts}`)}</li>
+          <li>{t(`onboarding.permissions.paste.${status.paste}`)}</li>
+        </ul>
       )}
-      {startupFailed && (
-        <p role="alert" className="text-xs">
-          {t("onboarding.permissions.macInputFailed")}
-        </p>
-      )}
+      {status &&
+        (status.shortcuts === "backend_failed" ||
+          status.paste === "failed" ||
+          (openedAccessibility && status.accessibility !== "granted")) && (
+          <div className="space-y-2">
+            <p className="text-xs text-text/70">
+              {t("onboarding.permissions.macRecover")}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void act(() => invoke("reveal_dictation_app"))}
+              >
+                {t("onboarding.permissions.revealApp")}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void act(relaunch)}
+              >
+                {t("onboarding.permissions.relaunch")}
+              </Button>
+            </div>
+          </div>
+        )}
       {actionFailed && (
         <p role="alert" className="text-xs">
           {t("onboarding.permissions.errors.requestFailed")}
@@ -175,7 +144,7 @@ export default function AccessibilityPermissions() {
         disabled={checking}
         onClick={() => void recheck()}
       >
-        {t("onboarding.permissions.recheck")}
+        {t(checking ? "common.loading" : "onboarding.permissions.recheck")}
       </Button>
     </section>
   );

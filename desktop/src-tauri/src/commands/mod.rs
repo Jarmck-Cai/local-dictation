@@ -142,6 +142,7 @@ pub fn check_apple_intelligence_available() -> bool {
 pub fn initialize_enigo(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if !crate::input::macos_accessibility_granted() {
+        log::debug!("macOS input initialization waiting for Accessibility");
         return Err("accessibility_permission_required".into());
     }
 
@@ -185,10 +186,12 @@ pub struct ShortcutsInitialized;
 pub fn initialize_shortcuts(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     if !crate::input::macos_accessibility_granted() {
+        log::debug!("macOS input initialization waiting for Accessibility");
         return Err("accessibility_permission_required".into());
     }
 
     // Check if already initialized
+    #[cfg(not(target_os = "macos"))]
     if app.try_state::<ShortcutsInitialized>().is_some() {
         log::debug!("Shortcuts already initialized");
         return Ok(());
@@ -200,10 +203,10 @@ pub fn initialize_shortcuts(app: AppHandle) -> Result<(), String> {
     crate::shortcut::init_shortcuts(&app);
 
     // Mark as initialized before reconciling the macOS Secure Input fallback.
-    app.manage(ShortcutsInitialized);
+    if app.manage(ShortcutsInitialized) {
+        log::info!("Shortcuts initialized successfully");
+    }
     crate::secure_input::reconcile_fallback(&app);
-
-    log::info!("Shortcuts initialized successfully");
     Ok(())
 }
 
@@ -229,5 +232,27 @@ pub fn open_dictation_privacy_settings(app: AppHandle, permission: String) -> Re
     {
         let _ = (app, permission);
         Err("privacy_settings_unavailable".into())
+    }
+}
+
+/// Show the application bundle that owns this running process.
+#[tauri::command]
+#[specta::specta]
+pub fn reveal_dictation_app(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let executable = std::env::current_exe().map_err(|_| "app_bundle_unavailable")?;
+        let bundle = executable
+            .ancestors()
+            .find(|path| path.extension() == Some(std::ffi::OsStr::new("app")))
+            .ok_or("app_bundle_unavailable")?;
+        app.opener()
+            .reveal_item_in_dir(bundle)
+            .map_err(|_| "app_bundle_unavailable".into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        Err("app_bundle_unavailable".into())
     }
 }

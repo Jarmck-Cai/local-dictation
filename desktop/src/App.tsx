@@ -23,15 +23,17 @@ import { DictationDataProvider } from "./hooks/DictationData";
 import { DictationStatus } from "./components/settings/DictationStatus";
 import { pasteErrorCode } from "./lib/dictationState";
 import { useOsType } from "./hooks/useOsType";
+import { useMacInputStatus } from "./hooks/useMacInputStatus";
 import AccessibilityPermissions from "./components/AccessibilityPermissions";
-import { MacGatewaySetup } from "./components/onboarding/MacGatewaySetup";
+import { MacOnboarding } from "./components/onboarding/MacOnboarding";
+import { useMacOnboarding } from "./hooks/useMacOnboarding";
 
 function App() {
   const { t, i18n } = useTranslation();
   const isMac = useOsType() === "macos";
   const [currentSection, setCurrentSection] =
     useState<SidebarSection>("history");
-  const [openGateway, setOpenGateway] = useState(false);
+  const onboarding = useMacOnboarding(isMac);
   const [microphoneDenied, setMicrophoneDenied] = useState(false);
   const {
     settings,
@@ -40,6 +42,10 @@ function App() {
     refreshAudioDevices,
     refreshOutputDevices,
   } = useSettings();
+  const macInput = useMacInputStatus(
+    isMac && !!settings,
+    settings?.bindings?.transcribe?.current_binding,
+  );
   const initialized = useRef(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -65,7 +71,6 @@ function App() {
     if (!settings || initialized.current) return;
     initialized.current = true;
     if (isMac) {
-      // The permission panel initializes Mac input after authorization.
       void refreshOutputDevices();
       return;
     }
@@ -203,13 +208,18 @@ function App() {
 
   // Mount settings controls only after the shared store finishes its first read.
   // Each control uses the same hook; mounting them sooner would repeat startup I/O.
-  if (isLoading || !settings) {
+  const loadingOnboarding = isMac && !onboarding.step;
+  if (isLoading || !settings || loadingOnboarding) {
     return (
       <div className="h-screen flex flex-col items-center justify-center gap-4">
         <p role="status" className="text-sm text-text/60">
-          {t(isLoading ? "common.loading" : "dictation.settingsFailed")}
+          {t(
+            isLoading || loadingOnboarding
+              ? "common.loading"
+              : "dictation.settingsFailed",
+          )}
         </p>
-        {!isLoading && (
+        {!isLoading && !loadingOnboarding && (
           <Button onClick={refreshSettings} variant="secondary">
             {t("dictation.retry")}
           </Button>
@@ -218,7 +228,29 @@ function App() {
     );
   }
 
+  if (
+    isMac &&
+    (onboarding.step === "pending" ||
+      onboarding.step === "permissions" ||
+      onboarding.step === "shortcut")
+  ) {
+    return (
+      <div dir={getLanguageDirection(i18n.language)}>
+        <Toaster theme="system" richColors closeButton />
+        <MacOnboarding input={macInput} onboarding={onboarding} />
+      </div>
+    );
+  }
+
   const statusAtTop = currentSection === "history";
+  const inputStatus = macInput.status;
+  const needsMacAttention =
+    isMac &&
+    inputStatus &&
+    (inputStatus.microphone !== "granted" ||
+      inputStatus.accessibility !== "granted" ||
+      inputStatus.shortcuts !== "ready" ||
+      inputStatus.paste !== "ready");
   const status = <DictationStatus key="status" atTop={statusAtTop} />;
 
   return (
@@ -248,15 +280,35 @@ function App() {
             ref={scrollRef}
             className={`qs-content flex-1 overflow-y-auto${currentSection === "meetings" ? " qs-meeting-container" : ""}`}
           >
-            {isMac && (
-              <div className="qs-mac-setup shrink-0 empty:hidden">
-                <AccessibilityPermissions />
-                <MacGatewaySetup
-                  onConfigure={() => {
-                    setOpenGateway(true);
-                    setCurrentSection("general");
-                  }}
-                />
+            {needsMacAttention && statusAtTop && (
+              <div className="qs-mac-setup flex items-center justify-between gap-4 px-4 py-1 text-xs">
+                <span>{t("onboarding.mac.attention")}</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setCurrentSection("general")}
+                >
+                  {t("onboarding.mac.openPermissions")}
+                </Button>
+              </div>
+            )}
+            {isMac && currentSection === "general" && (
+              <div className="qs-page mb-5 space-y-3">
+                <AccessibilityPermissions input={macInput} />
+                {onboarding.saveFailed && (
+                  <p role="alert" className="text-xs">
+                    {t("onboarding.mac.saveFailed")}
+                  </p>
+                )}
+                {onboarding.step === "deferred" && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void onboarding.goTo("permissions")}
+                  >
+                    {t("onboarding.mac.resume")}
+                  </Button>
+                )}
               </div>
             )}
             {!isMac && microphoneDenied && (
@@ -299,7 +351,16 @@ function App() {
                   }
                 >
                   {Section ? (
-                    <Section {...(id === "general" ? { openGateway } : {})} />
+                    <Section
+                      {...(id === "general" && isMac
+                        ? {
+                            macShortcutDisabled:
+                              inputStatus?.accessibility !== "granted" ||
+                              inputStatus?.shortcuts === "backend_failed" ||
+                              inputStatus?.shortcuts === "waiting",
+                          }
+                        : {})}
+                    />
                   ) : (
                     <SECTIONS_CONFIG.history.component
                       active={statusAtTop}

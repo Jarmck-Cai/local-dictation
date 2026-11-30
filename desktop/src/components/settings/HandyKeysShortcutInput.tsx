@@ -64,6 +64,8 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
 
     // Stop backend recording
     await commands.stopHandyKeysRecording().catch(console.error);
+    if (osType === "macos")
+      window.dispatchEvent(new Event("mac-shortcuts-changed"));
 
     // Restore original binding
     if (originalBinding) {
@@ -81,7 +83,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     keyedShortcutRef.current = "";
     modifierOnlyShortcutRef.current = "";
     setOriginalBinding("");
-  }, [isRecording, originalBinding, shortcutId, updateBinding, t]);
+  }, [isRecording, originalBinding, shortcutId, updateBinding, osType, t]);
 
   // Set up event listener for handy-keys events
   useEffect(() => {
@@ -119,6 +121,8 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
           unlistenRef.current = null;
         }
         await commands.stopHandyKeysRecording().catch(console.error);
+        if (osType === "macos")
+          window.dispatchEvent(new Event("mac-shortcuts-changed"));
         setIsRecording(false);
         setCurrentKeys("");
         currentKeysRef.current = "";
@@ -228,6 +232,16 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
               onClick: () => openUrl(SECURE_INPUT_HELP_URL),
             },
           });
+        } else if (
+          osType === "macos" &&
+          result.error === "accessibility_permission_required"
+        ) {
+          toast.error(t("onboarding.permissions.macAccessibilityHelp"));
+        } else if (
+          osType === "macos" &&
+          result.error === "shortcut_backend_unavailable"
+        ) {
+          toast.error(t("onboarding.permissions.shortcuts.backend_failed"));
         } else {
           toast.error(
             t("settings.general.shortcut.errors.set", {

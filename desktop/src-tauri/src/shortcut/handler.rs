@@ -35,6 +35,24 @@ pub fn handle_shortcut_event(
     hotkey_string: &str,
     is_pressed: bool,
 ) {
+    #[cfg(target_os = "macos")]
+    if let Some(token) = crate::mac_onboarding::trial::token() {
+        if binding_id == "transcribe" {
+            if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
+                let settings = get_settings(app);
+                coordinator.send_input(
+                    &crate::mac_onboarding::trial::binding_id(token),
+                    hotkey_string,
+                    is_pressed,
+                    settings.shortcut_activation,
+                    std::time::Duration::from_millis(settings.hold_threshold_ms),
+                );
+            }
+        }
+        if binding_id != "cancel" {
+            return;
+        }
+    }
     if binding_id == "toggle_cloud" {
         if CLOUD_PRESS.update(is_pressed)
             && crate::dictation_cleanup::toggle_dictation_cloud(app.clone()).is_err()
