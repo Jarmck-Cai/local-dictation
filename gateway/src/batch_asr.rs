@@ -348,9 +348,13 @@ where
     }
 
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let try_openai =
-        !routing.cloudflare_enabled() || !matches!(policy, BatchPolicy::TrialAfterRealtime);
-    if remaining >= MIN_BACKUP_TIME && try_openai {
+    let try_openai = if matches!(policy, BatchPolicy::TrialAfterRealtime) {
+        // When only a single backup fits, give that time to the other provider.
+        !routing.cloudflare_enabled() && remaining >= MIN_BACKUP_TIME * 2
+    } else {
+        remaining >= MIN_BACKUP_TIME
+    };
+    if try_openai {
         let cost = usage.seconds * OPENAI_MICRODOLLARS_PER_SECOND;
         let reserved = match usage.monthly_reservation {
             Some(reserve) => match reserve(cost as u64) {
@@ -554,6 +558,34 @@ mod tests {
         assert_eq!(stats.cloudflare_failure, Some("asr_timeout"));
         assert_eq!(stats.openai_reserved_micros, 150);
         assert!(Instant::now() < deadline);
+    }
+
+    #[tokio::test]
+    async fn realtime_replay_goes_to_deepseek_when_there_is_only_time_for_one_backup() {
+        let store = VocabularyStore::open_in_memory().unwrap();
+        let config = BatchAsrConfig::with_mock_openai_first();
+        let mut stats = BatchAttemptStats::default();
+        let reserve = |_| Ok(());
+        let (_, provider) = route_batch(
+            BatchUsage {
+                monthly_reservation: Some(&reserve),
+                ..legacy_usage(&store, 10, 2)
+            },
+            &config,
+            Instant::now() + Duration::from_millis(1_750),
+            BatchPolicy::TrialAfterRealtime,
+            &mut stats,
+            |provider, _| {
+                ready(match provider {
+                    Provider::DeepSeek => Ok("backup transcript".into()),
+                    _ => panic!("one backup window must go to DeepSeek"),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider, Provider::DeepSeek);
+        assert_eq!(stats.openai_reserved_micros, 0);
     }
 
     #[tokio::test]
