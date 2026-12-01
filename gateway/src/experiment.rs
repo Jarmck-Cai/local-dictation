@@ -1,10 +1,18 @@
 use crate::batch_asr::BatchAttemptStats;
 use serde_json::Value;
 use std::ops::Range;
+use std::time::Duration;
 use tokio::time::Instant;
 
 pub(super) const PCM_BYTES_PER_SECOND: usize = 48_000;
 const REALTIME_MICRODOLLARS_PER_SECOND: u64 = 284;
+
+pub(super) fn trial_cloudflare_timeout(audio_bytes: usize) -> Duration {
+    // 40 ms per second of audio, plus a fixed allowance. Bound it to leave
+    // time for the next provider under the same finalization deadline.
+    let audio_ms = audio_bytes as u64 * 1_000 / PCM_BYTES_PER_SECOND as u64;
+    Duration::from_millis((2_500 + audio_ms / 25).clamp(3_000, 3_800))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Assignment {
@@ -29,10 +37,12 @@ pub(super) struct TrialStats {
     pub(super) assignment: Assignment,
     pub(super) audio_bytes: usize,
     pub(super) realtime_attempted: bool,
+    pub(super) realtime_failure: Option<&'static str>,
     pub(super) realtime_cost: RealtimeEstimate,
     pub(super) batch: BatchAttemptStats,
     pub(super) finish_started: Option<Instant>,
     pub(super) asr_ms: Option<u64>,
+    pub(super) primary_timeout: Option<Duration>,
     pub(super) empty_result: bool,
 }
 
@@ -42,10 +52,12 @@ impl TrialStats {
             assignment,
             audio_bytes: 0,
             realtime_attempted: false,
+            realtime_failure: None,
             realtime_cost: RealtimeEstimate::default(),
             batch: BatchAttemptStats::default(),
             finish_started: None,
             asr_ms: None,
+            primary_timeout: None,
             empty_result: false,
         }
     }
@@ -63,11 +75,10 @@ impl TrialStats {
             Assignment::DesktopBatch => ("desktop_randomized", "cloudflare_batch"),
             Assignment::LaptopLive => ("laptop_control", "openai_realtime"),
         };
-        let provider = if self.realtime_attempted {
-            Some("openai_realtime")
-        } else {
-            self.batch.last_provider
-        };
+        let provider = self
+            .batch
+            .last_provider
+            .or(self.realtime_attempted.then_some("openai_realtime"));
         let outcome = match result {
             Err(_) => "error",
             Ok(()) if self.empty_result => "empty",
@@ -83,7 +94,10 @@ impl TrialStats {
             "finish_ms": self.finish_started.map(|started| started.elapsed().as_millis() as u64),
             "result": outcome,
             "failure": result.err(),
+            "primary_timeout_ms": self.primary_timeout.map(|limit| limit.as_millis() as u64),
+            "realtime_failure": self.realtime_failure,
             "cloudflare_attempted": self.batch.cloudflare_attempted,
+            "cloudflare_failure": self.batch.cloudflare_failure,
             "openai_batch_attempted": self.batch.openai_attempted,
             "deepseek_attempted": self.batch.deepseek_attempted,
             "openai_asr_estimate_micros": self.realtime_cost.reserved_micros + self.batch.openai_reserved_micros,
@@ -277,6 +291,32 @@ mod tests {
     }
 
     #[test]
+    fn cloudflare_timeout_accounts_for_duration_and_keeps_its_bounds() {
+        for (seconds, expected_ms) in [
+            (2, 3_000),
+            (15, 3_100),
+            (30, 3_700),
+            (37, 3_800),
+            (600, 3_800),
+        ] {
+            assert_eq!(
+                trial_cloudflare_timeout(seconds * PCM_BYTES_PER_SECOND),
+                Duration::from_millis(expected_ms)
+            );
+        }
+    }
+
+    #[test]
+    fn trial_journal_prefers_the_provider_used_after_realtime() {
+        let mut stats = TrialStats::new(Assignment::LaptopLive);
+        stats.realtime_attempted = true;
+        stats.batch.last_provider = Some("cloudflare");
+        let row = stats.journal_record("laptop", Ok(())).unwrap();
+        assert_eq!(row["assigned_route"], "openai_realtime");
+        assert_eq!(row["provider"], "cloudflare");
+    }
+
+    #[test]
     fn trial_journal_distinguishes_assignment_and_actual_provider_on_failure() {
         let mut stats = TrialStats::new(Assignment::DesktopBatch);
         stats.audio_bytes = 96_000;
@@ -297,7 +337,10 @@ mod tests {
                 "finish_ms": null,
                 "result": "error",
                 "failure": "asr_timeout",
+                "primary_timeout_ms": null,
+                "realtime_failure": null,
                 "cloudflare_attempted": true,
+                "cloudflare_failure": null,
                 "openai_batch_attempted": true,
                 "deepseek_attempted": false,
                 "openai_asr_estimate_micros": 150

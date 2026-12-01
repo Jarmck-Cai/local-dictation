@@ -1,6 +1,6 @@
 # 轻述轻量听写与词库同步网关（`local-dictation-gateway`）
 
-网关独立版本为 **0.5.0**（Git 标签 `gateway-v0.5.0`）。本版增加可选的内部转录对照试验，以及流式转录、整段转录和文字整理共用的 OpenAI 月度预算。
+网关独立版本为 **0.5.1**（Git 标签 `gateway-v0.5.1`）。本版为内部转录试验增加按录音时长调整的等待阈值，以及共用同一截止时间的网关内回退。
 
 面向 1–2 vCPU、1–2 GB 内存 Linux VPS（支持 `x86_64` 与 Ampere `aarch64`）的纯 Rust 单二进制网关服务：
 
@@ -43,11 +43,13 @@
 
 ### 内部转录试验与共享月度预算
 
-`GATEWAY_INTERNAL_ASR_TRIAL=1` 要求启用 `cloudflare_first`、OpenAI 流式识别和共享月度预算。它按已有设备令牌的标签分组。`desktop` 的每次 WebSocket 录音各有一半概率走 Cloudflare 优先的整段路径或 OpenAI 流式。`laptop` 固定选择 OpenAI 流式。Cloudflare 组在收到 `finish` 后发送整段音频。两组均沿用已有的回退机制，试验期间服务端关闭文字整理。
+`GATEWAY_INTERNAL_ASR_TRIAL=1` 要求启用 `cloudflare_first`、OpenAI 流式识别和共享月度预算。它按已有设备令牌的标签分组。`desktop` 的每次 WebSocket 录音各有一半概率走 Cloudflare 优先的整段路径或 OpenAI 流式。`laptop` 固定首选 OpenAI 流式。试验期间服务端关闭文字整理。
+
+网关收到 `finish` 后，试验识别共享最多 5.2 秒，留到 5.5 秒发送终稿或错误。Cloudflare 首选组的阈值为 `2.5 秒 + 0.04 × 音频秒数`，上下限为 3 秒和 3.8 秒。超时后在剩余时间内尝试预算内的 OpenAI 整段。OpenAI 流式的收尾阈值为 1.8 秒。流式收尾超时或出错时，网关用当前连接内的音频尝试 Cloudflare。DeepSeek 保留为还有足够时间时的后备。非试验设备和独立整段上传接口沿用原有策略。两条网关线路都未返回时，客户端仍可发起原有的回退。
 
 `GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS=5000` 让网关使用同一份 SQLite 账本限制三条 OpenAI 路径，按 UTC 自然月计算，覆盖原整段回退累计限额。网关在发送付费请求或音频前预留估算费用。上游失败时也保留已预留金额。可配对设置 `GATEWAY_OPENAI_MONTHLY_OPENING_MONTH`（`YYYY-MM`）和 `GATEWAY_OPENAI_MONTHLY_OPENING_CENTS`，为指定月份带入已有支出或保留额度。统计范围为使用此数据库的网关流量。其他服务使用同一 OpenAI 项目的费用，仍需在服务商账单核对。
 
-试验的 `dictate_asr_trial` 日志记录设备标签、分组、分配路线、实际服务方、录音时长、识别用时、网关收到 `finish` 后的用时、结果和成本估算。日志适合按分组比较 P50、P95、成功率及回退率。客户端自动粘贴耗时需要在本机测量。试验日志不包含原音频、转录正文或令牌。
+试验的 `dictate_asr_trial` 日志记录设备标签、分组、分配路线、实际服务方、首选阈值和错误、录音时长、识别用时、网关收到 `finish` 后的用时、结果和成本估算。日志适合按分组比较 P50、P95、成功率及回退率。客户端自动粘贴耗时需要在本机测量。试验日志不包含原音频、转录正文或令牌。
 
 ## 本机测试与跨架构静态编译
 

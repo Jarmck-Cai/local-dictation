@@ -1,6 +1,9 @@
 //! Delivers one authenticated push-to-talk recording over the live protocol.
 
-use crate::experiment::{pcm_to_wav, Assignment, RealtimeEstimate, TrialStats};
+use crate::batch_asr::BatchPolicy;
+use crate::experiment::{
+    pcm_to_wav, trial_cloudflare_timeout, Assignment, RealtimeEstimate, TrialStats,
+};
 use crate::{
     authenticate, batch_asr, upstream, ApiError, AppState, DictateContext, DictateMetadata,
     DictateResponse, DEFAULT_MAX_AUDIO_BYTES,
@@ -19,7 +22,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
-use tokio::time::{timeout, Instant};
+use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use tokio_tungstenite::{
     connect_async_with_config,
     tungstenite::{
@@ -39,8 +42,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(120);
 // Finish work and delivery fit within the Windows client's shortest 6 s
 // live deadline, with room for the network trip.
-const TRIAL_BATCH_ASR_TIMEOUT: Duration = Duration::from_millis(4_500);
-const TRIAL_BATCH_FINALIZE_TIMEOUT: Duration = Duration::from_millis(5_500);
+const TRIAL_REALTIME_TIMEOUT: Duration = Duration::from_millis(1_800);
+const TRIAL_ASR_TIMEOUT: Duration = Duration::from_millis(5_200);
+const TRIAL_FINALIZE_TIMEOUT: Duration = Duration::from_millis(5_500);
 const CLIENT_DISCONNECTED: &str = "stream_client_disconnected";
 
 type RealtimeSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -227,9 +231,9 @@ async fn next_frame(socket: &mut WebSocket) -> StreamResult<ClientFrame> {
 fn final_write_timeout(stats: &TrialStats) -> Duration {
     stats
         .finish_started
-        .filter(|_| stats.assignment == Assignment::DesktopBatch)
+        .filter(|_| stats.assignment != Assignment::Unenrolled)
         .map_or(WRITE_TIMEOUT, |started| {
-            TRIAL_BATCH_FINALIZE_TIMEOUT
+            TRIAL_FINALIZE_TIMEOUT
                 .saturating_sub(started.elapsed())
                 .min(WRITE_TIMEOUT)
         })
@@ -261,18 +265,78 @@ async fn transcribe_realtime(
     context: &DictateContext,
     stats: &mut TrialStats,
 ) -> StreamResult<(String, FinishControl)> {
-    let limit = state.config.max_audio_bytes;
+    let trial = stats.assignment != Assignment::Unenrolled;
+    let mut capture = RealtimeCapture {
+        finish: None,
+        replay: trial.then(Vec::new),
+    };
+    let primary = transcribe_realtime_primary(socket, state, context, stats, &mut capture).await;
+    let raw = match primary {
+        Ok(raw) => raw,
+        Err(code) => {
+            let (Some(pcm), Some(finish)) = (capture.replay.take(), capture.finish.as_mut()) else {
+                return Err(code);
+            };
+            if !(code.starts_with("asr_") || code == crate::monthly_budget::EXHAUSTED) {
+                return Err(code);
+            }
+            stats.realtime_failure = Some(code);
+            finalize_trial_batch(
+                socket,
+                state,
+                context,
+                stats,
+                pcm,
+                finish,
+                BatchPolicy::TrialAfterRealtime,
+            )
+            .await?
+        }
+    };
+    Ok((raw, capture.finish.ok_or("stream_finish_missing")?))
+}
+
+struct RealtimeCapture {
+    finish: Option<FinishControl>,
+    replay: Option<Vec<u8>>,
+}
+
+impl RealtimeCapture {
+    fn record(&mut self, stats: &mut TrialStats, frame: &[u8], limit: usize) -> StreamResult<()> {
+        account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
+        if let Some(pcm) = self.replay.as_mut() {
+            pcm.extend_from_slice(frame);
+        }
+        Ok(())
+    }
+}
+
+async fn transcribe_realtime_primary(
+    socket: &mut WebSocket,
+    state: &AppState,
+    context: &DictateContext,
+    stats: &mut TrialStats,
+    capture: &mut RealtimeCapture,
+) -> StreamResult<String> {
+    let ordinary_timeout = Duration::from_millis(state.config.asr_timeout_ms);
+    let trial = capture.replay.is_some();
+    let (limit, primary_timeout) = if trial {
+        let limit = state.config.max_audio_bytes.min(DEFAULT_MAX_AUDIO_BYTES);
+        let timeout = ordinary_timeout.min(TRIAL_REALTIME_TIMEOUT);
+        stats.primary_timeout = Some(timeout);
+        (limit, timeout)
+    } else {
+        (state.config.max_audio_bytes, ordinary_timeout)
+    };
     let first = loop {
         match next_frame(socket).await? {
             ClientFrame::Finish { cleanup_v1 } => {
-                return Ok((
-                    String::new(),
-                    FinishControl::new(context, cleanup_v1, stats),
-                ));
+                capture.finish = Some(FinishControl::new(context, cleanup_v1, stats));
+                return Ok(String::new());
             }
             ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
             ClientFrame::Audio(frame) => {
-                account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
+                capture.record(stats, &frame, limit)?;
                 // Avoid opening an upstream session for empty or digital-silence
                 // recordings. Do not trim audio once real input has arrived.
                 if frame.iter().any(|byte| *byte != 0) {
@@ -286,27 +350,33 @@ async fn transcribe_realtime(
     reserve_realtime(state, &mut stats.realtime_cost, 0..startup_bytes)?;
     stats.realtime_attempted = true;
     let mut startup_frames = vec![first];
-    let mut finish: Option<FinishControl> = None;
     let connect = timeout(CONNECT_TIMEOUT, open_upstream(state, context));
     tokio::pin!(connect);
     let mut upstream = loop {
+        let deadline = capture
+            .finish
+            .as_ref()
+            .map(|finish| finish.started_at + primary_timeout);
         tokio::select! {
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if trial && deadline.is_some() => {
+                return Err("asr_timeout");
+            }
             opened = &mut connect => break opened.map_err(|_| "asr_connect_timeout")??,
             frame = next_frame(socket) => {
                 let frame = frame?;
-                if let Some(finish) = finish.as_mut() {
+                if let Some(finish) = capture.finish.as_mut() {
                     finish.skip_cleanup(frame)?;
                     continue;
                 }
                 match frame {
                     ClientFrame::Audio(frame) => {
-                        account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
+                        capture.record(stats, &frame, limit)?;
                         account_audio(&mut startup_bytes, frame.len(), MAX_STARTUP_AUDIO_BYTES)
                             .map_err(|_| "asr_startup_buffer_full")?;
                         startup_frames.push(frame);
                     }
                     ClientFrame::Finish { cleanup_v1 } => {
-                        finish = Some(FinishControl::new(context, cleanup_v1, stats));
+                        capture.finish = Some(FinishControl::new(context, cleanup_v1, stats));
                     }
                     ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
                 }
@@ -315,29 +385,38 @@ async fn transcribe_realtime(
     };
 
     let mut sent_bytes = 0;
-    for frame in startup_frames {
-        reserve_realtime(
-            state,
-            &mut stats.realtime_cost,
-            sent_bytes..sent_bytes + frame.len(),
-        )?;
-        sent_bytes += frame.len();
-        append_audio(&mut upstream, &frame).await?;
+    let flush = async {
+        for frame in startup_frames {
+            reserve_realtime(
+                state,
+                &mut stats.realtime_cost,
+                sent_bytes..sent_bytes + frame.len(),
+            )?;
+            sent_bytes += frame.len();
+            append_audio(&mut upstream, &frame).await?;
+        }
+        Ok::<(), &'static str>(())
+    };
+    if let Some(finish) = capture.finish.as_ref().filter(|_| trial) {
+        timeout_at(finish.started_at + primary_timeout, flush)
+            .await
+            .map_err(|_| "asr_timeout")??;
+    } else {
+        flush.await?;
     }
     let mut preview = Preview::default();
-    let mut finish = loop {
-        if let Some(finish) = finish {
-            break finish;
-        }
+    while capture.finish.is_none() {
         tokio::select! {
             frame = next_frame(socket) => match frame? {
                 ClientFrame::Audio(frame) => {
-                    account_audio(&mut stats.audio_bytes, frame.len(), limit)?;
+                    capture.record(stats, &frame, limit)?;
                     reserve_realtime(state, &mut stats.realtime_cost, sent_bytes..sent_bytes + frame.len())?;
                     sent_bytes += frame.len();
                     append_audio(&mut upstream, &frame).await?;
                 }
-                ClientFrame::Finish { cleanup_v1 } => break FinishControl::new(context, cleanup_v1, stats),
+                ClientFrame::Finish { cleanup_v1 } => {
+                    capture.finish = Some(FinishControl::new(context, cleanup_v1, stats));
+                }
                 ClientFrame::SkipCleanup => return Err("invalid_stream_control"),
             },
             event = read_upstream(&mut upstream) => {
@@ -346,7 +425,8 @@ async fn transcribe_realtime(
                 }
             }
         }
-    };
+    }
+    let finish = capture.finish.as_mut().ok_or("stream_finish_missing")?;
 
     let finalize = async {
         if sent_bytes < MIN_COMMIT_BYTES {
@@ -361,20 +441,19 @@ async fn transcribe_realtime(
         send_upstream(&mut upstream, &json!({"type": "input_audio_buffer.commit"})).await?;
         await_transcript(&mut upstream).await
     };
-    let budget = Duration::from_millis(state.config.asr_timeout_ms);
-    let remaining = budget
-        .checked_sub(finish.started_at.elapsed())
-        .ok_or("asr_timeout")?;
-    let finalize = timeout(remaining, finalize);
+    let primary_deadline = finish.started_at + primary_timeout;
+    if Instant::now() >= primary_deadline {
+        return Err("asr_timeout");
+    }
+    let finalize = timeout_at(primary_deadline, finalize);
     tokio::pin!(finalize);
-    let raw = loop {
+    loop {
         tokio::select! {
             biased;
             frame = next_frame(socket) => finish.skip_cleanup(frame?)?,
-            result = &mut finalize => break result.map_err(|_| "asr_timeout")??,
+            result = &mut finalize => return result.map_err(|_| "asr_timeout")?,
         }
-    };
-    Ok((raw, finish))
+    }
 }
 
 fn reserve_realtime(
@@ -419,31 +498,48 @@ async fn transcribe_batch(
     if !pcm.iter().any(|byte| *byte != 0) {
         return Ok((String::new(), finish));
     }
+    let cloudflare_timeout = trial_cloudflare_timeout(pcm.len());
+    stats.primary_timeout = Some(cloudflare_timeout);
+    let policy = BatchPolicy::TrialInitial { cloudflare_timeout };
+    let raw = finalize_trial_batch(socket, state, context, stats, pcm, &mut finish, policy).await?;
+    Ok((raw, finish))
+}
+
+async fn finalize_trial_batch(
+    socket: &mut WebSocket,
+    state: &AppState,
+    context: &DictateContext,
+    stats: &mut TrialStats,
+    pcm: Vec<u8>,
+    finish: &mut FinishControl,
+    policy: BatchPolicy,
+) -> StreamResult<String> {
+    let deadline = finish.started_at
+        + TRIAL_ASR_TIMEOUT.min(Duration::from_millis(state.config.asr_timeout_ms));
+    if Instant::now() >= deadline {
+        return Err("asr_timeout");
+    }
     let wav = pcm_to_wav(&pcm);
     drop(pcm);
+    let limit = state.config.max_audio_bytes.min(DEFAULT_MAX_AUDIO_BYTES);
     let audio = upstream::AudioPayload::validate(wav, Some("audio.wav"), Some("audio/wav"), limit)?;
-    let budget = TRIAL_BATCH_ASR_TIMEOUT
-        .checked_sub(finish.started_at.elapsed())
-        .ok_or("asr_timeout")?;
-    let transcribe = timeout(
-        budget,
-        batch_asr::transcribe_with_timeout_observed(
-            state,
-            context,
-            audio,
-            Some(budget),
-            &mut stats.batch,
-        ),
+    let transcribe = batch_asr::transcribe_observed(
+        state,
+        context,
+        audio,
+        Some(deadline),
+        policy,
+        &mut stats.batch,
     );
     tokio::pin!(transcribe);
     let (raw, _) = loop {
         tokio::select! {
             biased;
-            result = &mut transcribe => break result.map_err(|_| "asr_timeout")??,
             frame = next_frame(socket) => finish.skip_cleanup(frame?)?,
+            result = &mut transcribe => break result?,
         }
     };
-    Ok((raw, finish))
+    Ok(raw)
 }
 
 #[derive(Default)]
@@ -686,3 +782,6 @@ async fn await_transcript(socket: &mut RealtimeSocket) -> StreamResult<String> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

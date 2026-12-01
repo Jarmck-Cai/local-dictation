@@ -5,7 +5,7 @@ use crate::vocab::VocabularyStore;
 use crate::{AppState, DictateContext, DEFAULT_OPENAI_ASR_MODEL, DEFAULT_OPENAI_BASE_URL};
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::time::Instant;
+use tokio::time::{timeout, timeout_at, Instant};
 
 pub const CLOUDFLARE_MODEL: &str = "@cf/openai/whisper-large-v3-turbo";
 const DEFAULT_CLOUDFLARE_DAILY_SECONDS: i64 = 12_000;
@@ -14,6 +14,14 @@ const OPENAI_MICRODOLLARS_PER_SECOND: i64 = 75;
 const MAX_ROUTED_TIMEOUT: Duration = Duration::from_secs(11);
 const MAX_PRIMARY_TIMEOUT: Duration = Duration::from_millis(5_500);
 const MAX_OPENAI_TIMEOUT: Duration = Duration::from_millis(3_500);
+const MIN_BACKUP_TIME: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+pub(crate) enum BatchPolicy {
+    Standard,
+    TrialInitial { cloudflare_timeout: Duration },
+    TrialAfterRealtime,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Provider {
@@ -37,6 +45,7 @@ pub(crate) struct BatchAttemptStats {
     pub(crate) last_provider: Option<&'static str>,
     pub(crate) openai_reserved_micros: u64,
     pub(crate) cloudflare_attempted: bool,
+    pub(crate) cloudflare_failure: Option<&'static str>,
     pub(crate) openai_attempted: bool,
     pub(crate) deepseek_attempted: bool,
 }
@@ -61,6 +70,17 @@ pub struct BatchAsrConfig {
 }
 
 impl BatchAsrConfig {
+    #[cfg(test)]
+    pub(crate) fn with_mock_cloudflare(endpoint: String) -> Self {
+        Self {
+            cloudflare_url: endpoint,
+            cloudflare_key: SecretString::new("mock-cloudflare").unwrap(),
+            deepseek_key: SecretString::new("unused-mock-key").unwrap(),
+            cloudflare_daily_seconds: 60,
+            openai_budget_micros: 0,
+        }
+    }
+
     pub(crate) fn from_env() -> Result<Option<Self>, String> {
         match std::env::var("GATEWAY_BATCH_ASR_MODE").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("" | "openai") => return Ok(None),
@@ -124,30 +144,23 @@ pub(crate) async fn transcribe(
     context: &DictateContext,
     audio: AudioPayload,
 ) -> Result<(String, &'static str), &'static str> {
-    transcribe_with_timeout(state, context, audio, None).await
-}
-
-pub(crate) async fn transcribe_with_timeout(
-    state: &AppState,
-    context: &DictateContext,
-    audio: AudioPayload,
-    max: Option<Duration>,
-) -> Result<(String, &'static str), &'static str> {
-    transcribe_with_timeout_observed(
+    transcribe_observed(
         state,
         context,
         audio,
-        max,
+        None,
+        BatchPolicy::Standard,
         &mut BatchAttemptStats::default(),
     )
     .await
 }
 
-pub(crate) async fn transcribe_with_timeout_observed(
+pub(crate) async fn transcribe_observed(
     state: &AppState,
     context: &DictateContext,
     audio: AudioPayload,
-    max: Option<Duration>,
+    limit: Option<Instant>,
+    policy: BatchPolicy,
     stats: &mut BatchAttemptStats,
 ) -> Result<(String, &'static str), &'static str> {
     let mut total = Duration::from_millis(state.config.asr_timeout_ms);
@@ -155,13 +168,11 @@ pub(crate) async fn transcribe_with_timeout_observed(
     if routing.is_some() {
         total = total.min(MAX_ROUTED_TIMEOUT);
     }
-    if let Some(max) = max {
-        total = total.min(max);
-    }
-    if total.is_zero() {
+    let now = Instant::now();
+    let deadline = limit.map_or(now + total, |limit| limit.min(now + total));
+    if deadline <= now {
         return Err("asr_timeout");
     }
-    let deadline = Instant::now() + total;
     let reserve_openai = |micros| state.reserve_openai(micros);
     let monthly_reservation = state
         .config
@@ -171,6 +182,9 @@ pub(crate) async fn transcribe_with_timeout_observed(
 
     let attempt = async {
         let Some(routing) = routing else {
+            if matches!(policy, BatchPolicy::TrialAfterRealtime) {
+                return Err("asr_not_configured");
+            }
             if let Some(reserve) = monthly_reservation {
                 let cost = openai_monthly_cost(&audio.bytes)?;
                 reserve(cost)?;
@@ -199,6 +213,7 @@ pub(crate) async fn transcribe_with_timeout_observed(
             },
             routing,
             deadline,
+            policy,
             stats,
             |provider, timeout| {
                 let audio = &audio;
@@ -240,7 +255,7 @@ pub(crate) async fn transcribe_with_timeout_observed(
         )
         .await
     };
-    tokio::time::timeout_at(deadline, attempt)
+    timeout_at(deadline, attempt)
         .await
         .map_err(|_| "asr_timeout")?
         .map(|(text, provider)| (text, provider.name()))
@@ -257,6 +272,7 @@ async fn route_batch<F, Fut>(
     usage: BatchUsage<'_>,
     routing: &BatchAsrConfig,
     deadline: Instant,
+    policy: BatchPolicy,
     stats: &mut BatchAttemptStats,
     mut send: F,
 ) -> Result<(String, Provider), &'static str>
@@ -270,16 +286,24 @@ where
         usage.seconds,
         routing.cloudflare_daily_seconds,
     )? {
-        let timeout = deadline
+        let max_cloudflare_timeout = match policy {
+            BatchPolicy::TrialInitial { cloudflare_timeout } => cloudflare_timeout,
+            _ => MAX_PRIMARY_TIMEOUT,
+        };
+        let allowed = deadline
             .saturating_duration_since(Instant::now())
-            .min(MAX_PRIMARY_TIMEOUT);
-        if timeout.is_zero() {
+            .min(max_cloudflare_timeout);
+        if allowed.is_zero() {
             return Err("asr_timeout");
         }
         stats.record_attempt(Provider::Cloudflare);
-        match send(Provider::Cloudflare, timeout).await {
+        match timeout(allowed, send(Provider::Cloudflare, allowed))
+            .await
+            .unwrap_or(Err("asr_timeout"))
+        {
             Ok(text) => return Ok((text, Provider::Cloudflare)),
             Err(code) => {
+                stats.cloudflare_failure = Some(code);
                 log::warn!("batch_asr_try_failed provider=cloudflare reason={code}");
                 if code == "asr_cloudflare_daily_limit" {
                     usage.store.exhaust_asr_quota(
@@ -293,7 +317,7 @@ where
     }
 
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining >= Duration::from_secs(1) {
+    if remaining >= MIN_BACKUP_TIME && !matches!(policy, BatchPolicy::TrialAfterRealtime) {
         let cost = usage.seconds * OPENAI_MICRODOLLARS_PER_SECOND;
         let reserved = match usage.monthly_reservation {
             Some(reserve) => match reserve(cost as u64) {
@@ -311,7 +335,12 @@ where
         if reserved {
             stats.openai_reserved_micros = cost as u64;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = (remaining / 2).min(MAX_OPENAI_TIMEOUT);
+            let timeout = if matches!(policy, BatchPolicy::Standard) {
+                remaining / 2
+            } else {
+                remaining
+            }
+            .min(MAX_OPENAI_TIMEOUT);
             if timeout.is_zero() {
                 return Err("asr_timeout");
             }
@@ -324,7 +353,8 @@ where
     }
 
     let timeout = deadline.saturating_duration_since(Instant::now());
-    if timeout.is_zero() {
+    if timeout.is_zero() || (!matches!(policy, BatchPolicy::Standard) && timeout < MIN_BACKUP_TIME)
+    {
         return Err("asr_timeout");
     }
     stats.record_attempt(Provider::DeepSeek);
@@ -455,6 +485,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_trial_cloudflare_leaves_the_shared_deadline_for_openai() {
+        let store = VocabularyStore::open_in_memory().unwrap();
+        let mut calls = Vec::new();
+        let mut stats = BatchAttemptStats::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (_, provider) = route_batch(
+            legacy_usage(&store, 10, 2),
+            &routing(),
+            deadline,
+            BatchPolicy::TrialInitial {
+                cloudflare_timeout: Duration::from_millis(15),
+            },
+            &mut stats,
+            |provider, timeout| {
+                calls.push((provider, timeout));
+                async move {
+                    match provider {
+                        Provider::Cloudflare => std::future::pending().await,
+                        Provider::OpenAi => Ok("fallback transcript".into()),
+                        Provider::DeepSeek => panic!("OpenAI succeeded"),
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(provider, Provider::OpenAi);
+        assert_eq!(calls[0], (Provider::Cloudflare, Duration::from_millis(15)));
+        assert_eq!(calls[1].0, Provider::OpenAi);
+        assert!(calls[1].1 > Duration::from_millis(1_200) && calls[1].1 < Duration::from_secs(2));
+        assert_eq!(stats.cloudflare_failure, Some("asr_timeout"));
+        assert_eq!(stats.openai_reserved_micros, 150);
+        assert!(Instant::now() < deadline);
+    }
+
+    #[tokio::test]
     async fn monthly_budget_replaces_legacy_cap_and_skips_only_exhaustion() {
         let store = VocabularyStore::open_in_memory().unwrap();
         let config = BatchAsrConfig {
@@ -486,6 +552,7 @@ mod tests {
                 },
                 &config,
                 Instant::now() + MAX_ROUTED_TIMEOUT,
+                BatchPolicy::Standard,
                 &mut stats,
                 |_, _| ready(Ok("test".to_owned())),
             )
@@ -520,6 +587,7 @@ mod tests {
                 legacy_usage(&usage, day, 10),
                 &config,
                 Instant::now() + MAX_ROUTED_TIMEOUT,
+                BatchPolicy::Standard,
                 &mut BatchAttemptStats::default(),
                 |provider, timeout| {
                     assert!(timeout <= MAX_ROUTED_TIMEOUT);
@@ -543,6 +611,7 @@ mod tests {
             legacy_usage(&usage, 10, 10),
             &config,
             Instant::now() + MAX_ROUTED_TIMEOUT,
+            BatchPolicy::Standard,
             &mut BatchAttemptStats::default(),
             |provider, _| {
                 calls.push(provider);
@@ -575,6 +644,7 @@ mod tests {
                 legacy_usage(&usage, day, 1),
                 &config,
                 Instant::now() + MAX_ROUTED_TIMEOUT,
+                BatchPolicy::Standard,
                 &mut BatchAttemptStats::default(),
                 |provider, _| {
                     calls.push(provider);
