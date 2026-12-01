@@ -17,17 +17,24 @@ pub(super) fn trial_cloudflare_timeout(audio_bytes: usize) -> Duration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Assignment {
     Unenrolled,
+    FixedLive,
     DesktopLive,
     DesktopBatch,
     LaptopLive,
 }
 
 impl Assignment {
-    pub(super) fn choose(enabled: bool, device_id: &str, flip: impl FnOnce() -> bool) -> Self {
-        match (enabled, device_id) {
-            (true, "desktop") if flip() => Self::DesktopBatch,
-            (true, "desktop") => Self::DesktopLive,
-            (true, "laptop") => Self::LaptopLive,
+    pub(super) fn choose(
+        enabled: bool,
+        cloudflare: bool,
+        device_id: &str,
+        flip: impl FnOnce() -> bool,
+    ) -> Self {
+        match (enabled, cloudflare, device_id) {
+            (true, false, "desktop" | "laptop") => Self::FixedLive,
+            (true, true, "desktop") if flip() => Self::DesktopBatch,
+            (true, true, "desktop") => Self::DesktopLive,
+            (true, true, "laptop") => Self::LaptopLive,
             _ => Self::Unenrolled,
         }
     }
@@ -71,6 +78,7 @@ impl TrialStats {
     fn journal_record(&self, device_id: &str, result: Result<(), &'static str>) -> Option<Value> {
         let (group, assigned_route) = match self.assignment {
             Assignment::Unenrolled => return None,
+            Assignment::FixedLive => ("realtime_fixed", "openai_realtime"),
             Assignment::DesktopLive => ("desktop_randomized", "openai_realtime"),
             Assignment::DesktopBatch => ("desktop_randomized", "cloudflare_batch"),
             Assignment::LaptopLive => ("laptop_control", "openai_realtime"),
@@ -183,25 +191,40 @@ mod tests {
     fn only_the_enrolled_desktop_uses_the_coin_flip() {
         let unused = || panic!("these recordings cannot be randomized");
         assert_eq!(
-            Assignment::choose(false, "desktop", unused),
+            Assignment::choose(false, true, "desktop", unused),
             Assignment::Unenrolled
         );
         assert_eq!(
-            Assignment::choose(true, "other", unused),
+            Assignment::choose(true, true, "other", unused),
             Assignment::Unenrolled
         );
         assert_eq!(
-            Assignment::choose(true, "laptop", unused),
+            Assignment::choose(true, true, "laptop", unused),
             Assignment::LaptopLive
         );
         assert_eq!(
-            Assignment::choose(true, "desktop", || false),
+            Assignment::choose(true, true, "desktop", || false),
             Assignment::DesktopLive
         );
         assert_eq!(
-            Assignment::choose(true, "desktop", || true),
+            Assignment::choose(true, true, "desktop", || true),
             Assignment::DesktopBatch
         );
+    }
+
+    #[test]
+    fn pausing_cloudflare_fixes_both_devices_to_realtime() {
+        for device in ["desktop", "laptop"] {
+            let assignment = Assignment::choose(true, false, device, || {
+                panic!("fixed route must not randomize")
+            });
+            assert_eq!(assignment, Assignment::FixedLive);
+            let log = TrialStats::new(assignment)
+                .journal_record(device, Ok(()))
+                .unwrap();
+            assert_eq!(log["group"], "realtime_fixed");
+            assert_eq!(log["assigned_route"], "openai_realtime");
+        }
     }
 
     #[test]

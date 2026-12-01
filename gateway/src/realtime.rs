@@ -62,7 +62,12 @@ pub(super) async fn handle_stream(
             code: "realtime_asr_not_configured",
         });
     }
-    let assignment = Assignment::choose(state.config.internal_trial, &device_id, rand::random);
+    let assignment = Assignment::choose(
+        state.config.internal_trial,
+        state.config.cloudflare_asr_enabled(),
+        &device_id,
+        rand::random,
+    );
     Ok(ws
         .read_buffer_size(8 * 1024)
         .max_message_size(MAX_CLIENT_MESSAGE)

@@ -139,7 +139,7 @@ impl GatewayConfig {
                 || self.openai_realtime_asr_model.is_none()
             {
                 return Err(
-                    "internal ASR trial requires Cloudflare-first batch and OpenAI realtime".into(),
+                    "internal ASR trial requires routed batch ASR and OpenAI realtime".into(),
                 );
             }
         }
@@ -173,11 +173,17 @@ impl GatewayConfig {
     }
 
     pub fn batch_asr_model(&self) -> &str {
-        if self.batch_asr.is_some() {
+        if self.cloudflare_asr_enabled() {
             batch_asr::CLOUDFLARE_MODEL
         } else {
             &self.openai_asr_model
         }
+    }
+
+    fn cloudflare_asr_enabled(&self) -> bool {
+        self.batch_asr
+            .as_ref()
+            .is_some_and(batch_asr::BatchAsrConfig::cloudflare_enabled)
     }
 }
 

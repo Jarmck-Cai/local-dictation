@@ -8,6 +8,7 @@ use crate::{
     GatewayConfig,
 };
 use axum::{
+    extract::Multipart,
     routing::{get, post},
     Json, Router,
 };
@@ -23,18 +24,27 @@ async fn serve(router: Router) -> std::net::SocketAddr {
 
 #[tokio::test]
 async fn a_stalled_realtime_handshake_or_final_reuses_the_same_recording_on_cloudflare() {
-    tokio::join!(expect_realtime_replay(true), expect_realtime_replay(false));
+    tokio::join!(
+        expect_realtime_replay(true, false),
+        expect_realtime_replay(false, false)
+    );
 }
 
-async fn expect_realtime_replay(stall_handshake: bool) {
+#[tokio::test]
+async fn with_cloudflare_paused_a_stalled_desktop_realtime_uses_openai_batch_in_the_same_socket() {
+    expect_realtime_replay(false, true).await;
+}
+
+async fn expect_realtime_replay(stall_handshake: bool, openai_first: bool) {
     let pcm = [0, 0]
         .repeat(600)
         .into_iter()
         .chain([1, 0].repeat(2_400))
         .collect::<Vec<_>>();
-    let call_audio = STANDARD.encode(pcm_to_wav(&pcm));
+    let wav = pcm_to_wav(&pcm);
+    let call_audio = STANDARD.encode(&wav);
     let reached = Arc::new(Notify::new());
-    let cf_calls = Arc::new(AtomicUsize::new(0));
+    let batch_calls = Arc::new(AtomicUsize::new(0));
     let commits = Arc::new(AtomicUsize::new(0));
     let upstream = serve(
         Router::new()
@@ -68,29 +78,52 @@ async fn expect_realtime_replay(stall_handshake: bool) {
             .route(
                 "/cloudflare",
                 post({
-                    let cf_calls = cf_calls.clone();
+                    let batch_calls = batch_calls.clone();
                     move |Json(request): Json<Value>| async move {
+                        assert!(!openai_first, "Cloudflare is paused");
                         assert_eq!(request["audio"], call_audio);
-                        cf_calls.fetch_add(1, Ordering::Relaxed);
+                        batch_calls.fetch_add(1, Ordering::Relaxed);
                         Json(json!({"success":true,"result":{"text":"synthetic fallback"}}))
+                    }
+                }),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post({
+                    let batch_calls = batch_calls.clone();
+                    move |mut request: Multipart| async move {
+                        assert!(openai_first);
+                        let mut audio_verified = false;
+                        while let Some(field) = request.next_field().await.unwrap() {
+                            if field.name() == Some("file") {
+                                assert_eq!(&field.bytes().await.unwrap()[..], &wav);
+                                audio_verified = true;
+                            }
+                        }
+                        assert!(audio_verified);
+                        batch_calls.fetch_add(1, Ordering::Relaxed);
+                        Json(json!({"text":"synthetic fallback"}))
                     }
                 }),
             ),
     )
     .await;
     let token = "mock-laptop-token-for-trial";
+    let device = if openai_first { "desktop" } else { "laptop" };
     let config = GatewayConfig {
         bind_addr: "127.0.0.1:0".into(),
         db_path: ":memory:".into(),
-        tokens: TokenRegistry::parse(&format!("laptop={token}")).unwrap(),
+        tokens: TokenRegistry::parse(&format!("{device}={token}")).unwrap(),
         openai_api_key: SecretString::new("mock-openai"),
         openai_base_url: format!("http://{upstream}/v1"),
         openai_asr_model: crate::DEFAULT_OPENAI_ASR_MODEL.into(),
         openai_realtime_asr_model: Some(crate::DEFAULT_OPENAI_REALTIME_ASR_MODEL.into()),
         openai_cleanup_model: None,
-        batch_asr: Some(BatchAsrConfig::with_mock_cloudflare(format!(
-            "http://{upstream}/cloudflare"
-        ))),
+        batch_asr: Some(if openai_first {
+            BatchAsrConfig::with_mock_openai_first()
+        } else {
+            BatchAsrConfig::with_mock_cloudflare(format!("http://{upstream}/cloudflare"))
+        }),
         openai_monthly_budget: MonthlyBudget::from_values(Some("5000"), None, None).unwrap(),
         internal_trial: true,
         max_audio_bytes: DEFAULT_MAX_AUDIO_BYTES,
@@ -141,7 +174,7 @@ async fn expect_realtime_replay(stall_handshake: bool) {
     let final_text: Value = serde_json::from_str(response.to_text().unwrap()).unwrap();
     assert_eq!(final_text["raw_text"], "synthetic fallback");
     assert!(finished.elapsed() >= TRIAL_REALTIME_TIMEOUT);
-    assert_eq!(cf_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(batch_calls.load(Ordering::Relaxed), 1);
     assert_eq!(
         commits.load(Ordering::Relaxed),
         usize::from(!stall_handshake)

@@ -61,11 +61,15 @@ impl BatchAttemptStats {
     }
 }
 
+struct CloudflareConfig {
+    url: String,
+    key: SecretString,
+    daily_seconds: i64,
+}
+
 pub struct BatchAsrConfig {
-    cloudflare_url: String,
-    cloudflare_key: SecretString,
+    cloudflare: Option<CloudflareConfig>,
     deepseek_key: SecretString,
-    cloudflare_daily_seconds: i64,
     openai_budget_micros: i64,
 }
 
@@ -73,39 +77,43 @@ impl BatchAsrConfig {
     #[cfg(test)]
     pub(crate) fn with_mock_cloudflare(endpoint: String) -> Self {
         Self {
-            cloudflare_url: endpoint,
-            cloudflare_key: SecretString::new("mock-cloudflare").unwrap(),
+            cloudflare: Some(CloudflareConfig {
+                url: endpoint,
+                key: SecretString::new("mock-cloudflare").unwrap(),
+                daily_seconds: 60,
+            }),
+            ..Self::with_mock_openai_first()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mock_openai_first() -> Self {
+        Self {
+            cloudflare: None,
             deepseek_key: SecretString::new("unused-mock-key").unwrap(),
-            cloudflare_daily_seconds: 60,
             openai_budget_micros: 0,
         }
     }
 
     pub(crate) fn from_env() -> Result<Option<Self>, String> {
-        match std::env::var("GATEWAY_BATCH_ASR_MODE").as_deref() {
+        let cloudflare = match std::env::var("GATEWAY_BATCH_ASR_MODE").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("" | "openai") => return Ok(None),
-            Ok("cloudflare_first") => {}
+            Ok("openai_first") => None,
+            Ok("cloudflare_first") => Some(CloudflareConfig::from_env()?),
             _ => return Err("invalid GATEWAY_BATCH_ASR_MODE".into()),
-        }
-        let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").unwrap_or_default();
-        if account.len() != 32 || !account.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("invalid CLOUDFLARE_ACCOUNT_ID for cloudflare_first".into());
-        }
+        };
         Ok(Some(Self {
-            cloudflare_url: format!(
-                "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CLOUDFLARE_MODEL}"
-            ),
-            cloudflare_key: secret_from_env("CLOUDFLARE_API_TOKEN")?,
+            cloudflare,
             deepseek_key: secret_from_env("DEEPSEEK_API_KEY")?,
-            cloudflare_daily_seconds: limit_from_env(
-                "GATEWAY_CLOUDFLARE_DAILY_SECONDS",
-                DEFAULT_CLOUDFLARE_DAILY_SECONDS,
-            )?,
             openai_budget_micros: limit_from_env(
                 "GATEWAY_OPENAI_BATCH_BUDGET_CENTS",
                 DEFAULT_OPENAI_BUDGET_CENTS,
             )? * 10_000,
         }))
+    }
+
+    pub(crate) fn cloudflare_enabled(&self) -> bool {
+        self.cloudflare.is_some()
     }
 
     pub(crate) fn validate_openai(&self, config: &crate::GatewayConfig) -> Result<(), String> {
@@ -120,11 +128,30 @@ impl BatchAsrConfig {
     }
 }
 
+impl CloudflareConfig {
+    fn from_env() -> Result<Self, String> {
+        let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").unwrap_or_default();
+        if account.len() != 32 || !account.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("invalid CLOUDFLARE_ACCOUNT_ID for cloudflare_first".into());
+        }
+        Ok(Self {
+            url: format!(
+                "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{CLOUDFLARE_MODEL}"
+            ),
+            key: secret_from_env("CLOUDFLARE_API_TOKEN")?,
+            daily_seconds: limit_from_env(
+                "GATEWAY_CLOUDFLARE_DAILY_SECONDS",
+                DEFAULT_CLOUDFLARE_DAILY_SECONDS,
+            )?,
+        })
+    }
+}
+
 fn secret_from_env(name: &str) -> Result<SecretString, String> {
     std::env::var(name)
         .ok()
         .and_then(SecretString::new)
-        .ok_or_else(|| format!("missing or invalid {name} for cloudflare_first"))
+        .ok_or_else(|| format!("missing or invalid {name} for routed batch ASR"))
 }
 
 fn limit_from_env(name: &str, maximum: i64) -> Result<i64, String> {
@@ -220,10 +247,12 @@ pub(crate) async fn transcribe_observed(
                 async move {
                     match provider {
                         Provider::Cloudflare => {
+                            let cloudflare =
+                                routing.cloudflare.as_ref().ok_or("asr_not_configured")?;
                             upstream::transcribe_cloudflare(
                                 &state.http,
-                                &routing.cloudflare_url,
-                                &routing.cloudflare_key,
+                                &cloudflare.url,
+                                &cloudflare.key,
                                 audio,
                                 context.meta.language.as_deref(),
                                 &context.prompt_terms,
@@ -280,12 +309,7 @@ where
     F: FnMut(Provider, Duration) -> Fut,
     Fut: Future<Output = Result<String, &'static str>>,
 {
-    if usage.store.reserve_asr_usage(
-        "cloudflare",
-        usage.day,
-        usage.seconds,
-        routing.cloudflare_daily_seconds,
-    )? {
+    if let Some(cloudflare) = routing.cloudflare.as_ref() {
         let max_cloudflare_timeout = match policy {
             BatchPolicy::TrialInitial { cloudflare_timeout } => cloudflare_timeout,
             _ => MAX_PRIMARY_TIMEOUT,
@@ -296,28 +320,37 @@ where
         if allowed.is_zero() {
             return Err("asr_timeout");
         }
-        stats.record_attempt(Provider::Cloudflare);
-        match timeout(allowed, send(Provider::Cloudflare, allowed))
-            .await
-            .unwrap_or(Err("asr_timeout"))
-        {
-            Ok(text) => return Ok((text, Provider::Cloudflare)),
-            Err(code) => {
-                stats.cloudflare_failure = Some(code);
-                log::warn!("batch_asr_try_failed provider=cloudflare reason={code}");
-                if code == "asr_cloudflare_daily_limit" {
-                    usage.store.exhaust_asr_quota(
-                        "cloudflare",
-                        usage.day,
-                        routing.cloudflare_daily_seconds,
-                    )?;
+        if usage.store.reserve_asr_usage(
+            "cloudflare",
+            usage.day,
+            usage.seconds,
+            cloudflare.daily_seconds,
+        )? {
+            stats.record_attempt(Provider::Cloudflare);
+            match timeout(allowed, send(Provider::Cloudflare, allowed))
+                .await
+                .unwrap_or(Err("asr_timeout"))
+            {
+                Ok(text) => return Ok((text, Provider::Cloudflare)),
+                Err(code) => {
+                    stats.cloudflare_failure = Some(code);
+                    log::warn!("batch_asr_try_failed provider=cloudflare reason={code}");
+                    if code == "asr_cloudflare_daily_limit" {
+                        usage.store.exhaust_asr_quota(
+                            "cloudflare",
+                            usage.day,
+                            cloudflare.daily_seconds,
+                        )?;
+                    }
                 }
             }
         }
     }
 
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining >= MIN_BACKUP_TIME && !matches!(policy, BatchPolicy::TrialAfterRealtime) {
+    let try_openai =
+        !routing.cloudflare_enabled() || !matches!(policy, BatchPolicy::TrialAfterRealtime);
+    if remaining >= MIN_BACKUP_TIME && try_openai {
         let cost = usage.seconds * OPENAI_MICRODOLLARS_PER_SECOND;
         let reserved = match usage.monthly_reservation {
             Some(reserve) => match reserve(cost as u64) {
@@ -335,12 +368,13 @@ where
         if reserved {
             stats.openai_reserved_micros = cost as u64;
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let timeout = if matches!(policy, BatchPolicy::Standard) {
-                remaining / 2
-            } else {
-                remaining
-            }
-            .min(MAX_OPENAI_TIMEOUT);
+            let timeout =
+                if matches!(policy, BatchPolicy::Standard) || !routing.cloudflare_enabled() {
+                    remaining / 2
+                } else {
+                    remaining
+                }
+                .min(MAX_OPENAI_TIMEOUT);
             if timeout.is_zero() {
                 return Err("asr_timeout");
             }
@@ -467,11 +501,13 @@ mod tests {
 
     fn routing() -> BatchAsrConfig {
         BatchAsrConfig {
-            cloudflare_url: String::new(),
-            cloudflare_key: SecretString::new("mock-cloudflare").unwrap(),
-            deepseek_key: SecretString::new("mock-deepseek").unwrap(),
-            cloudflare_daily_seconds: 10,
+            cloudflare: Some(CloudflareConfig {
+                url: String::new(),
+                key: SecretString::new("mock-cloudflare").unwrap(),
+                daily_seconds: 10,
+            }),
             openai_budget_micros: 10 * OPENAI_MICRODOLLARS_PER_SECOND,
+            ..BatchAsrConfig::with_mock_openai_first()
         }
     }
 
@@ -521,13 +557,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_first_can_use_deepseek_after_openai_fails_or_has_no_budget() {
+        let store = VocabularyStore::open_in_memory().unwrap();
+        let config = BatchAsrConfig::with_mock_openai_first();
+        for policy in [BatchPolicy::Standard, BatchPolicy::TrialAfterRealtime] {
+            for budget_available in [true, false] {
+                let reserve = |amount| {
+                    assert_eq!(amount, 150);
+                    if budget_available {
+                        Ok(())
+                    } else {
+                        Err(EXHAUSTED)
+                    }
+                };
+                let mut stats = BatchAttemptStats::default();
+                let mut calls = Vec::new();
+                let (_, provider) = route_batch(
+                    BatchUsage {
+                        monthly_reservation: Some(&reserve),
+                        ..legacy_usage(&store, 10, 2)
+                    },
+                    &config,
+                    Instant::now() + Duration::from_secs(4),
+                    policy,
+                    &mut stats,
+                    |provider, timeout| {
+                        calls.push(provider);
+                        ready(match provider {
+                            Provider::OpenAi => {
+                                assert!(timeout <= Duration::from_secs(2));
+                                Err("asr_timeout")
+                            }
+                            Provider::DeepSeek => Ok("synthetic fallback".into()),
+                            Provider::Cloudflare => panic!("Cloudflare is paused"),
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(provider, Provider::DeepSeek);
+                if budget_available {
+                    assert_eq!(calls, [Provider::OpenAi, Provider::DeepSeek]);
+                    assert_eq!(stats.openai_reserved_micros, 150);
+                } else {
+                    assert_eq!(calls, [Provider::DeepSeek]);
+                    assert_eq!(stats.openai_reserved_micros, 0);
+                }
+                assert!(!stats.cloudflare_attempted && stats.deepseek_attempted);
+            }
+        }
+        assert!(store.reserve_asr_usage("cloudflare", 10, 1, 1).unwrap());
+    }
+
+    #[tokio::test]
     async fn monthly_budget_replaces_legacy_cap_and_skips_only_exhaustion() {
         let store = VocabularyStore::open_in_memory().unwrap();
-        let config = BatchAsrConfig {
-            cloudflare_daily_seconds: 0,
-            openai_budget_micros: 0,
-            ..routing()
-        };
+        let config = BatchAsrConfig::with_mock_openai_first();
 
         for (reservation, expected) in [
             (Ok(()), Ok(Provider::OpenAi)),

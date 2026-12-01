@@ -26,6 +26,32 @@ use tokio::sync::Notify;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
 
 #[test]
+fn openai_first_internal_trial_validates_without_cloudflare_credentials() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_local-dictation-gateway"))
+        .env_remove("CLOUDFLARE_ACCOUNT_ID")
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .env_remove("GATEWAY_OPENAI_MONTHLY_OPENING_CENTS")
+        .env_remove("GATEWAY_OPENAI_MONTHLY_OPENING_MONTH")
+        .env("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        .env("OPENAI_ASR_MODEL", "gpt-transcribe")
+        .env("OPENAI_REALTIME_ASR_MODEL", "gpt-live-transcribe")
+        .env("OPENAI_API_KEY", "mock-test-key")
+        .env("DEEPSEEK_API_KEY", "mock-deepseek-key")
+        .env("GATEWAY_BATCH_ASR_MODE", "openai_first")
+        .env("GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS", "5000")
+        .env("GATEWAY_INTERNAL_ASR_TRIAL", "1")
+        .env("GATEWAY_AUTH_TOKENS", "desktop=local-test-token-123")
+        .env("GATEWAY_BIND_ADDR", "127.0.0.1:invalid-port")
+        .env("GATEWAY_DB_PATH", ":memory:")
+        .env("RUST_LOG", "error")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("Failed to bind"), "{stderr}");
+}
+
+#[test]
 fn internal_trial_rejects_startup_without_a_shared_openai_budget() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_local-dictation-gateway"))
         .env_remove("GATEWAY_OPENAI_MONTHLY_BUDGET_CENTS")
