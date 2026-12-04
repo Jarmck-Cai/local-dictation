@@ -209,6 +209,9 @@ mod timing_replay_tests {
         for (flags, expected) in [(8, "meeting_alignment_flags"), (4, "meeting_alignment_timestamp_error"), (1, "meeting_alignment_discontinuity")] {
             let mut input = fixture();
             input.packets[26].flags = flags;
+            if flags == 4 {
+                input.packets[26].qpc_100ns -= 12_000;
+            }
             assert_eq!(run(input).unwrap_err(), expected);
         }
         let mut input = fixture();

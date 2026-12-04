@@ -234,6 +234,7 @@ const warningCodes: Record<string, MeetingWarningKey | null> = {
   meeting_alignment_incomplete_recording: "meetings.warningIncompleteRecording",
   meeting_apm_input_clamped: "meetings.warningInputClamped",
   // These observations have already passed native clock integrity validation.
+  meeting_alignment_timestamp_repaired: null,
   meeting_alignment_clock_timestamp_jitter: null,
   meeting_alignment_initial_discontinuity: null,
   meeting_alignment_remote_resume_discontinuity: null,

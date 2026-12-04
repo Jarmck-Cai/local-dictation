@@ -253,7 +253,10 @@ fn clock_consensus_does_not_hide_packet_integrity_errors_or_unknown_audio_gaps()
                         match defect {
                             0 => packet.device_frame_position += 160,
                             1 => packet.sequence += 1,
-                            2 => packet.flags |= 4,
+                            2 => {
+                                packet.flags |= 4;
+                                packet.qpc_100ns -= 12_000;
+                            }
                             3 => packet.flags |= 1,
                             4 => packet.qpc_100ns -= 300_000,
                             6 => packet.flags |= 8,
@@ -272,6 +275,113 @@ fn clock_consensus_does_not_hide_packet_integrity_errors_or_unknown_audio_gaps()
             fixture.open().err().as_deref(),
             Some(expected),
             "defect={defect}"
+        );
+    }
+}
+
+#[test]
+fn isolated_timestamp_errors_repair_across_chunks_without_changing_audio_or_files() {
+    let record = |with_errors| {
+        let fixture = Fixture::new();
+        let mut writer = fixture.writer();
+        for sequence in 0..503 {
+            for source in [Source::Microphone, Source::Remote] {
+                let mut packet = consensus_packet(16000, 0.0, sequence, 0);
+                packet.source = source;
+                if sequence != 37 {
+                    packet.flags = 0;
+                    packet.data = (0..160)
+                        .flat_map(|i| signal((sequence * 160 + i) as f64 / 16000.0).to_le_bytes())
+                        .collect();
+                }
+                if with_errors && source == Source::Microphone && matches!(sequence, 37 | 499 | 501)
+                {
+                    packet.flags |= 4;
+                    packet.qpc_100ns -= 4_000;
+                }
+                writer.append(packet).unwrap();
+            }
+        }
+        writer.finish(MeetingStatus::Recorded, None, None).unwrap();
+        fixture
+    };
+    let reference = record(false);
+    let trial = record(true);
+    let directory = trial.root.join("synthetic");
+    let before: Vec<_> = fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| {
+            let path = entry.unwrap().path();
+            let data = fs::read(&path).unwrap();
+            (path, data)
+        })
+        .collect();
+    let aligned = trial.open().unwrap();
+    let repairs: Vec<_> = aligned
+        .warnings()
+        .iter()
+        .filter(|warning| warning.code == "meeting_alignment_timestamp_repaired")
+        .collect();
+    assert_eq!(repairs.len(), 1);
+    assert_eq!(repairs[0].source, Source::Microphone);
+    let expected = collect(reference.open().unwrap());
+    let actual = collect(aligned);
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert_eq!(actual.start_qpc_100ns, expected.start_qpc_100ns);
+        assert_eq!(actual.valid_samples, expected.valid_samples);
+        assert_eq!(actual.microphone, expected.microphone);
+        assert_eq!(actual.remote, expected.remote);
+    }
+    for (path, data) in before {
+        assert_eq!(fs::read(path).unwrap(), data);
+    }
+}
+
+#[test]
+fn uncertain_timestamp_requires_clean_neighbors_with_contiguous_audio_and_plausible_clocks() {
+    for defect in [
+        "first",
+        "last",
+        "consecutive",
+        "discontinuity",
+        "sequence",
+        "position",
+        "clock",
+        "epoch",
+        "format",
+    ] {
+        let fixture = Fixture::new();
+        let mut writer = fixture.writer();
+        for sequence in 0..4 {
+            let mut packet = consensus_packet(16000, 0.0, sequence, 0);
+            let marked = match defect {
+                "first" => sequence == 0,
+                "last" => sequence == 3,
+                "consecutive" => matches!(sequence, 1 | 2),
+                _ => sequence == 1,
+            };
+            if marked {
+                packet.flags |= 4;
+            }
+            if sequence == 2 {
+                match defect {
+                    "discontinuity" => packet.flags |= 1,
+                    "sequence" => packet.sequence += 1,
+                    "position" => packet.device_frame_position += 1,
+                    "clock" => packet.qpc_100ns += 12_000,
+                    "epoch" => packet.epoch += 1,
+                    "format" => packet.format.channel_mask = 1,
+                    _ => (),
+                }
+            }
+            writer.append(packet).unwrap();
+        }
+        writer.finish(MeetingStatus::Recorded, None, None).unwrap();
+        assert_eq!(
+            fixture.open().err().as_deref(),
+            Some("meeting_alignment_timestamp_error"),
+            "{defect}"
         );
     }
 }

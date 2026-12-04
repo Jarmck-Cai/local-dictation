@@ -1,8 +1,8 @@
 //! Bounded offline device-clock alignment on the common 16 kHz QPC timeline.
 //!
 //! Two read-only validation passes retain chunk/clock-segment metadata, not audio;
-//! rendering holds one raw packet and a FIR window per source. A contiguous device
-//! clock uses fixed-window timestamp consensus and a 250us model-consistency gate.
+//! rendering keeps bounded packet lookahead and a FIR window per source. A
+//! contiguous device clock uses fixed-window timestamp consensus.
 //! Non-affine clocks, unavailable sources, and unknown discontinuities fail
 //! explicitly rather than invent silence.
 //! Only heartbeat-covered remote no-playback intervals can split a clock segment.
@@ -16,13 +16,18 @@ use rubato::{
 };
 use std::collections::{BTreeMap, VecDeque};
 
-const QPC_HZ: f64 = 10_000_000.0;
+const TICKS_PER_SECOND: u64 = 10_000_000;
+const QPC_HZ: f64 = TICKS_PER_SECOND as f64;
 const SAMPLE_TICKS: u64 = 625;
 const FRAME_TICKS: u64 = 100_000;
 // Project engineering contracts, not a per-packet precision guarantee from WASAPI.
 const CLOCK_MODEL_TOLERANCE: u64 = 2_500;
+// Two fitted clocks can differ by more than an individual local inlier.
+const CLOCK_WINDOW_MODEL_TOLERANCE: u64 = 4_000;
 const MAX_BOUNDARY_PADDING: u64 = 2_500;
-const MAX_INPUT_ANCHOR_UNCERTAINTY: f64 = 10_000.0;
+const MAX_INPUT_ANCHOR_UNCERTAINTY: u64 = 10_000;
+const SILENT_PACKET: u32 = 2;
+const TIMESTAMP_ERROR: u32 = 4;
 const CLOCK_WINDOW_ANCHORS: usize = 32;
 const MIN_CONSENSUS_ANCHORS: u64 = 64;
 const GAP_THRESHOLD: f64 = 20_000.0;
@@ -538,7 +543,7 @@ impl ClockWindow {
         let mut inliers = 0;
         for anchor in &self.anchors {
             let residual = (anchor.time - fit.time(anchor.position)).abs();
-            if residual > MAX_INPUT_ANCHOR_UNCERTAINTY {
+            if residual > MAX_INPUT_ANCHOR_UNCERTAINTY as f64 {
                 return Err("meeting_alignment_qpc_jitter".into());
             }
             if residual <= CLOCK_MODEL_TOLERANCE as f64 {
@@ -611,7 +616,7 @@ impl<'a> ClockValidator<'a> {
         for position in [local.first_position, local.end_position] {
             let fitted =
                 self.segment.clock.intercept + self.segment.clock.ticks_per_frame * position;
-            if (local.time(position) - fitted).abs() > CLOCK_MODEL_TOLERANCE as f64 {
+            if (local.time(position) - fitted).abs() > CLOCK_WINDOW_MODEL_TOLERANCE as f64 {
                 return Err("meeting_alignment_qpc_jitter".into());
             }
         }
@@ -743,6 +748,9 @@ struct PacketStream {
     chunks: Vec<ChunkMeta>,
     next_chunk: usize,
     reader: Option<ChunkReader>,
+    pending: Option<CapturePacket>,
+    previous_reliable: Option<Previous>,
+    first_repair: Option<(u32, u64)>,
     ordinal: u64,
 }
 impl PacketStream {
@@ -758,14 +766,45 @@ impl PacketStream {
                 .collect(),
             next_chunk: 0,
             reader: None,
+            pending: None,
+            previous_reliable: None,
+            first_repair: None,
             ordinal: 0,
         }
     }
     fn next(&mut self) -> Result<Option<CapturePacket>, String> {
+        let mut packet = match self.pending.take() {
+            Some(packet) => packet,
+            None => match self.read_raw()? {
+                Some(packet) => packet,
+                None => return Ok(None),
+            },
+        };
+        if packet.flags & TIMESTAMP_ERROR != 0 {
+            let next = self
+                .read_raw()?
+                .ok_or("meeting_alignment_timestamp_error")?;
+            let qpc = self
+                .previous_reliable
+                .take()
+                .and_then(|previous| previous.repair_timestamp(&packet, &next))
+                .ok_or("meeting_alignment_timestamp_error")?;
+            packet.qpc_100ns = qpc;
+            packet.flags &= !TIMESTAMP_ERROR;
+            self.first_repair.get_or_insert((packet.epoch, qpc));
+            self.pending = Some(next);
+        } else {
+            self.previous_reliable =
+                (packet.flags & !SILENT_PACKET == 0).then(|| Previous::from(&packet));
+        }
+        self.ordinal += 1;
+        Ok(Some(packet))
+    }
+
+    fn read_raw(&mut self) -> Result<Option<CapturePacket>, String> {
         loop {
             if let Some(reader) = &mut self.reader {
                 if let Some(packet) = reader.next_packet().map_err(str::to_owned)? {
-                    self.ordinal += 1;
                     return Ok(Some(packet));
                 }
                 self.reader = None;
@@ -782,14 +821,61 @@ impl PacketStream {
         }
     }
 }
-#[derive(Clone, Copy)]
 struct Previous {
     epoch: u32,
     sequence: u64,
     position: u64,
     qpc: u64,
     frames: u32,
-    sample_rate: u32,
+    format: AudioFormat,
+}
+
+impl From<&CapturePacket> for Previous {
+    fn from(packet: &CapturePacket) -> Self {
+        Self {
+            epoch: packet.epoch,
+            sequence: packet.sequence,
+            position: packet.device_frame_position,
+            qpc: packet.qpc_100ns,
+            frames: packet.frames,
+            format: packet.format.clone(),
+        }
+    }
+}
+
+impl Previous {
+    fn repair_timestamp(&self, packet: &CapturePacket, next: &CapturePacket) -> Option<u64> {
+        // Both anchors must be original packets from the same uninterrupted clock.
+        if packet.flags & !(SILENT_PACKET | TIMESTAMP_ERROR) != 0
+            || next.flags & !SILENT_PACKET != 0
+            || self.epoch != packet.epoch
+            || packet.epoch != next.epoch
+            || self.format != packet.format
+            || packet.format != next.format
+            || self.sequence.checked_add(1)? != packet.sequence
+            || packet.sequence.checked_add(1)? != next.sequence
+            || self.position.checked_add(u64::from(self.frames))? != packet.device_frame_position
+            || packet
+                .device_frame_position
+                .checked_add(u64::from(packet.frames))?
+                != next.device_frame_position
+        {
+            return None;
+        }
+
+        let span_ticks = u128::from(next.qpc_100ns.checked_sub(self.qpc)?);
+        let span_frames = u128::from(self.frames) + u128::from(packet.frames);
+        let rate = u128::from(self.format.sample_rate);
+        let nominal = span_frames * u128::from(TICKS_PER_SECOND);
+        let tolerance = MAX_INPUT_ANCHOR_UNCERTAINTY;
+        if (span_ticks * rate).abs_diff(nominal) > u128::from(tolerance) * rate {
+            return None;
+        }
+        let offset = (span_ticks * u128::from(self.frames) + span_frames / 2) / span_frames;
+        let qpc = self.qpc.checked_add(u64::try_from(offset).ok()?)?;
+        (self.qpc < qpc && qpc < next.qpc_100ns && qpc.abs_diff(packet.qpc_100ns) <= tolerance)
+            .then_some(qpc)
+    }
 }
 fn health_covers(
     health: &[SourceHealth],
@@ -831,9 +917,6 @@ fn scan_source(
     let mut builder: Option<Builder> = None;
     let mut previous: Option<Previous> = None;
     while let Some(packet) = stream.next()? {
-        if packet.flags & 4 != 0 {
-            return Err("meeting_alignment_timestamp_error".into());
-        }
         if packet.flags & !7 != 0 {
             return Err("meeting_alignment_flags".into());
         }
@@ -841,8 +924,8 @@ fn scan_source(
             .device_frame_position
             .checked_add(packet.frames as u64)
             .ok_or("meeting_alignment_clock_overflow")?;
-        let mut new_segment = previous.is_none_or(|p| p.epoch != packet.epoch);
-        if let Some(prev) = previous {
+        let mut new_segment = previous.as_ref().is_none_or(|p| p.epoch != packet.epoch);
+        if let Some(prev) = &previous {
             if packet.epoch < prev.epoch {
                 return Err("meeting_alignment_epoch_regression".into());
             }
@@ -859,7 +942,7 @@ fn scan_source(
                     return Err("meeting_alignment_qpc_regression".into());
                 }
                 let expected =
-                    prev.qpc as f64 + prev.frames as f64 * QPC_HZ / prev.sample_rate as f64;
+                    prev.qpc as f64 + prev.frames as f64 * QPC_HZ / prev.format.sample_rate as f64;
                 let gap = packet.qpc_100ns as f64 - expected;
                 let position_gap =
                     packet.device_frame_position != prev.position + prev.frames as u64;
@@ -900,7 +983,7 @@ fn scan_source(
             }
             builder = Some(Builder::new(&packet, stream.ordinal - 1));
             if packet.flags & 1 != 0 {
-                let code = if previous.is_some_and(|p| p.epoch == packet.epoch) {
+                let code = if previous.as_ref().is_some_and(|p| p.epoch == packet.epoch) {
                     "meeting_alignment_remote_resume_discontinuity"
                 } else {
                     "meeting_alignment_initial_discontinuity"
@@ -912,14 +995,16 @@ fn scan_source(
             .as_mut()
             .ok_or("meeting_alignment_state")?
             .push(&packet, stream.ordinal - 1)?;
-        previous = Some(Previous {
-            epoch: packet.epoch,
-            sequence: packet.sequence,
-            position: packet.device_frame_position,
-            qpc: packet.qpc_100ns,
-            frames: packet.frames,
-            sample_rate: packet.format.sample_rate,
-        });
+        previous = Some(Previous::from(&packet));
+    }
+    if let Some((epoch, qpc)) = stream.first_repair {
+        observation(
+            warnings,
+            source,
+            epoch,
+            qpc,
+            "meeting_alignment_timestamp_repaired",
+        );
     }
     if let Some(old) = builder {
         push_segment(&mut segments, old)?;

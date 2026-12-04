@@ -106,6 +106,7 @@ function transport(
       transcript: async (id) => ({
         ...transcript(id),
         warnings: [
+          "meeting_alignment_timestamp_repaired",
           "meeting_alignment_clock_timestamp_jitter",
           "meeting_alignment_initial_discontinuity",
           "meeting_alignment_remote_resume_discontinuity",
