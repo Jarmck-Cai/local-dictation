@@ -1,5 +1,5 @@
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
-use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
+use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error};
 use crate::dictation_cleanup::{self, CleanupOutcome, CleanupSession};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
@@ -236,13 +236,11 @@ impl ShortcutAction for TranscribeAction {
                 .as_ref()
                 .map(|m| m.supports_streaming)
                 .unwrap_or(false);
-        let vad_policy = if !settings.vad_enabled {
-            VadPolicy::Disabled
-        } else if model_supports_streaming {
-            VadPolicy::Streaming
-        } else {
-            VadPolicy::Offline
-        };
+        let vad_policy = crate::dictation_capture_policy::recording_vad_policy(
+            settings.vad_enabled,
+            use_cloud_gateway,
+            model_supports_streaming,
+        );
         if model_supports_streaming {
             tm.start_stream();
         }
@@ -457,6 +455,37 @@ impl ShortcutAction for TranscribeAction {
 
             let stop_recording_time = Instant::now();
             let samples = rm.stop_recording(&binding_id, cancel_generation);
+            let capture_stats = rm.last_capture_stats();
+            let (leading_silence_ms, trailing_silence_ms) = samples
+                .as_ref()
+                .map(|buf| crate::dictation_capture_policy::silence_edges_ms(buf))
+                .unwrap_or((0, 0));
+            timing.captured_samples = Some(capture_stats.captured_samples as u64);
+            timing.emitted_samples = Some(capture_stats.emitted_samples as u64);
+            timing.leading_silence_ms = Some(leading_silence_ms);
+            timing.trailing_silence_ms = Some(trailing_silence_ms);
+            timing.vad_policy = Some(
+                crate::dictation_capture_policy::vad_policy_name(capture_stats.vad_policy).into(),
+            );
+            timing.mic_open_without_frames = Some(!capture_stats.received_input);
+            if !capture_stats.received_input {
+                warn!(
+                    "dictation capture: mic opened without frames; captured_samples={} emitted_samples={} vad_policy={}",
+                    capture_stats.captured_samples,
+                    capture_stats.emitted_samples,
+                    crate::dictation_capture_policy::vad_policy_name(capture_stats.vad_policy)
+                );
+            } else {
+                debug!(
+                    "dictation capture: captured_samples={} emitted_samples={} leading_silence_ms={} trailing_silence_ms={} vad_policy={} dropped_samples={}",
+                    capture_stats.captured_samples,
+                    capture_stats.emitted_samples,
+                    leading_silence_ms,
+                    trailing_silence_ms,
+                    crate::dictation_capture_policy::vad_policy_name(capture_stats.vad_policy),
+                    capture_stats.dropped_samples
+                );
+            }
             // stop_recording seals the final captured block and restores playback
             // before this sound. Neither playback nor our chime can enter the tail.
             if !rm.was_cancelled_since(cancel_generation) {
@@ -481,7 +510,13 @@ impl ShortcutAction for TranscribeAction {
                 }
 
                 if samples.is_empty() {
-                    debug!("Recording produced no audio samples; skipping persistence");
+                    warn!(
+                        "Recording produced no audio samples; captured_samples={} emitted_samples={} received_input={} vad_policy={}",
+                        capture_stats.captured_samples,
+                        capture_stats.emitted_samples,
+                        capture_stats.received_input,
+                        crate::dictation_capture_policy::vad_policy_name(capture_stats.vad_policy)
+                    );
                     timing.outcome = "no_audio".into();
                     timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                     crate::dictation_metrics::record(&ah, timing);
@@ -820,7 +855,13 @@ impl ShortcutAction for TranscribeAction {
                     }
                 }
             } else {
-                debug!("No samples retrieved from recording stop");
+                warn!(
+                    "No samples retrieved from recording stop; captured_samples={} emitted_samples={} received_input={} vad_policy={}",
+                    capture_stats.captured_samples,
+                    capture_stats.emitted_samples,
+                    capture_stats.received_input,
+                    crate::dictation_capture_policy::vad_policy_name(capture_stats.vad_policy)
+                );
                 timing.outcome = crate::dictation_metrics::stopped_without_audio_outcome(
                     rm.was_cancelled_since(cancel_generation),
                 )

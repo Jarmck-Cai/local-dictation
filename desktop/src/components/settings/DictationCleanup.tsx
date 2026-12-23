@@ -8,6 +8,8 @@ import {
   type CleanupStrength,
   type DictationConfigView,
 } from "@/lib/dictation";
+import { dictationApi, type DictationTiming } from "@/lib/dictationApi";
+import { cleanupFallbackReason } from "@/lib/dictationState";
 import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { SettingsGroup } from "../ui/SettingsGroup";
@@ -88,6 +90,26 @@ export const DictationCleanup = ({ settings }: CleanupSettingsProps) => {
   const { t } = useTranslation();
   const { config, setConfig, busy, loadFailed, dirty, setDirty, load, save } =
     settings;
+  const [latestTiming, setLatestTiming] = useState<DictationTiming | null>(
+    null,
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void dictationApi
+      .getMetrics()
+      .then((rows) => {
+        if (!cancelled) setLatestTiming(rows[0] ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setLatestTiming(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [config?.mode]);
+
+  const fallbackReason = cleanupFallbackReason(latestTiming);
 
   return (
     <SettingsGroup title={t("dictation.cleanup.title")}>
@@ -138,6 +160,15 @@ export const DictationCleanup = ({ settings }: CleanupSettingsProps) => {
               {t(`dictation.cleanup.hints.${config.mode}`)}
             </p>
             {config.mode === "cloud" && <DictationCloudControl />}
+            {config.mode === "cloud" && fallbackReason && (
+              <p role="status" className="text-xs text-warning">
+                {t("dictation.cloud.fallbackNotice", {
+                  reason: t(`dictation.timing.outcomes.${fallbackReason}`, {
+                    defaultValue: fallbackReason,
+                  }),
+                })}
+              </p>
+            )}
             {config.mode !== "off" && (
               <details className="group border-t border-mid-gray/15">
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-2 rounded-md py-2 text-sm font-medium hover:text-text/70 focus-visible:outline-2 focus-visible:outline-logo-primary [&::-webkit-details-marker]:hidden">

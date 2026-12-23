@@ -819,12 +819,12 @@
       "localModelPlaceholder": "填写本机服务中的模型名称",
       "strength": "整理强度",
       "strengths": {
-        "faithful": "贴近原话",
-        "light": "轻整理",
-        "clear": "清晰表达"
+        "faithful": "轻量排版",
+        "light": "标准整理",
+        "clear": "清晰顺句"
       },
       "strengthHints": {
-        "faithful": "主要处理标点和明确错词，尽量保留原来的口语和句式。",
+        "faithful": "默认档。忠实原话，只修标点、明显口水和当场改口，并把列举整理成列表、按语义分段。",
         "light": "删除无意义填充词、重复和明确口误，保留你的说话方式。",
         "clear": "在原意范围内调整局部语序，让表达更清楚，保留语气和意图。"
       },
@@ -921,7 +921,9 @@
       "hint": "暂停会跳过尚未完成的云端整理，保留本地转录。恢复从下一次录音生效；本机模型模式不受影响。",
       "loadFailed": "无法读取云端状态。",
       "changeFailed": "未能更改云端状态，请重试。",
-      "policy": "短文等待预算为 3 秒，长文最多 8 秒；连续 3 次超时或网络失败后，云端自动暂停 10 分钟。"
+      "policy": "短文等待预算为 3 秒，长文最多 8 秒；连续 3 次超时或网络失败后，云端自动暂停 10 分钟。",
+      "pausedNotice": "云端整理已暂停，当前会保留识别原文。点恢复后，从下一次录音重新整理。",
+      "fallbackNotice": "上次整理未完成（{{reason}}），已保留原文。可检查网关或恢复云端整理后重试。"
     },
     "timing": {
       "title": "最近一次处理耗时",
@@ -1079,7 +1081,7 @@
       "cloudRecognition": "云端识别",
       "localRecognition": "本机识别",
       "modeUnavailable": "整理状态暂不可用",
-      "cloudPaused": "云端整理已暂停",
+      "cloudPaused": "云端整理已暂停，当前保留原文",
       "shortcut": "按住 {{shortcut}} 说话",
       "shortcutWithKey": "按住 <keycap>{{shortcut}}</keycap> 说话",
       "dataHelp": "查看当前模式的数据处理说明",

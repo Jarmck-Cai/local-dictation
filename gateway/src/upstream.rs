@@ -341,12 +341,12 @@ pub fn build_cleanup_system_prompt(
 ) -> String {
     let mut prompt = SYSTEM_PROMPT.to_string();
     prompt.push_str(match strength {
-        CleanupStrength::Faithful => "\n整理强度：贴近原话。主要修正标点和明确错词，保留大部分口语、填充词、重复及句式，不做语法润色。",
-        CleanupStrength::Light => "\n整理强度：轻整理。删除无意义的嗯、呃等填充词、重复和明确口误改口，合理断句，保留说话方式、句式及语气。",
-        CleanupStrength::Clear => "\n整理强度：清晰表达。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
+        CleanupStrength::Faithful => "\n整理强度：轻量排版。忠实原话，只做低干扰整理：自然补全并修正中英文标点（问句用问号，合并流式停顿造成的多余句号或逗号，规范中英混排空格与标点）；仅删除明显无意义的嗯、呃、啊等口水音和当场明确改口的废句。严禁同义改写、改语气、扩写、总结、翻译或回答问题。",
+        CleanupStrength::Light => "\n整理强度：标准整理。删除无意义的嗯、呃等填充词、重复和明确口误改口，合理断句，保留说话方式、句式及语气。",
+        CleanupStrength::Clear => "\n整理强度：清晰顺句。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
     });
     prompt.push_str(if natural_paragraphs {
-        "\n按内容关系合理断句并分自然段；主题或语义转折确有需要时才空行，不要每次停顿都分段。当说话人明确使用“第一、第二、第三”或“首先、其次、最后”或“一是、二是”等列举多项要点时，将其结构化为跨行 `1. / 2. / 3.` 有序列表；普通单句或“第一时间、第一名”等固定搭配绝不拆成列表，列表末尾不加多余空行。"
+        "\n按内容关系合理断句并分自然段；较长的多句内容在语义自然转折处才空一行，短句（一两句）保持紧凑单段，不要每次停顿都分段，结尾不加多余换行。当说话人明确使用“第一、第二、第三”、“首先、其次、最后”、“一是、二是”、“第 1 点、第 2 点”或 first/second 等列举多项要点时，将其结构化为跨行 `1. / 2. / 3.` 有序列表；明确的并列无序条目可合理换行或列点。普通单句或“第一时间、第一名、第一天”等固定搭配绝不拆成列表，列表末尾不加多余空行。"
     } else {
         "\n合理断句，保留原有段落，不额外增加段落、空行或列表。"
     });
@@ -622,5 +622,20 @@ mod cleanup_tests {
         .await;
         server.abort();
         assert_eq!(result, Ok(RAW.to_owned()));
+    }
+
+    #[test]
+    fn faithful_prompt_is_light_layout_without_rewriting() {
+        let prompt = build_cleanup_system_prompt(CleanupStrength::Faithful, true, &[]);
+        assert!(prompt.contains("轻量排版"));
+        assert!(prompt.contains("严禁同义改写"));
+        assert!(prompt.contains("第一时间、第一名、第一天"));
+        assert!(prompt.contains("1. / 2. / 3."));
+        assert!(prompt.contains("问句用问号"));
+        let light = build_cleanup_system_prompt(CleanupStrength::Light, true, &[]);
+        assert!(light.contains("标准整理"));
+        let clear = build_cleanup_system_prompt(CleanupStrength::Clear, false, &[]);
+        assert!(clear.contains("清晰顺句"));
+        assert!(clear.contains("不额外增加段落"));
     }
 }

@@ -819,12 +819,12 @@
       "localModelPlaceholder": "Model name from your local service",
       "strength": "Cleanup strength",
       "strengths": {
-        "faithful": "Close to speech",
-        "light": "Light cleanup",
-        "clear": "Clear expression"
+        "faithful": "Light layout",
+        "light": "Standard cleanup",
+        "clear": "Clear sentences"
       },
       "strengthHints": {
-        "faithful": "Fix punctuation and clear errors while preserving your phrasing.",
+        "faithful": "Default. Stay faithful to the original speech: fix punctuation, obvious fillers, and self-corrections, then format lists and natural paragraphs.",
         "light": "Remove empty fillers and repetitions, with conservative sentence cleanup.",
         "clear": "Improve local sentence order and clarity while keeping your meaning and tone."
       },
@@ -921,7 +921,9 @@
       "hint": "Pause skips pending cloud cleanup and keeps local transcription. Resume applies to the next recording; local model mode is unaffected.",
       "loadFailed": "Cloud status could not be read.",
       "changeFailed": "Cloud status could not be changed. Please retry.",
-      "policy": "Short text gets a 3-second cloud budget, with up to 8 seconds for longer text. Three consecutive timeouts or network failures pause cloud cleanup for 10 minutes."
+      "policy": "Short text gets a 3-second cloud budget, with up to 8 seconds for longer text. Three consecutive timeouts or network failures pause cloud cleanup for 10 minutes.",
+      "pausedNotice": "Cloud cleanup is paused, so the original transcript is kept. Resume to clean up starting with the next recording.",
+      "fallbackNotice": "The last cleanup did not finish ({{reason}}), so the original transcript was kept. Check the gateway or resume cloud cleanup and try again."
     },
     "timing": {
       "title": "Latest processing time",
@@ -1079,7 +1081,7 @@
       "cloudRecognition": "Cloud recognition",
       "localRecognition": "Local recognition",
       "modeUnavailable": "Cleanup status unavailable",
-      "cloudPaused": "Cloud cleanup paused",
+      "cloudPaused": "Cloud cleanup paused; original transcript kept",
       "shortcut": "Hold {{shortcut}} to speak",
       "shortcutWithKey": "Hold <keycap>{{shortcut}}</keycap> to speak",
       "dataHelp": "View data handling for the current mode",

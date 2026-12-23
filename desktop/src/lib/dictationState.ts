@@ -88,3 +88,31 @@ export function distinctCleanupReason(timing: DictationTiming): string | null {
   const reason = timing.cleanup_reason?.trim();
   return reason && reason !== timing.outcome ? reason : null;
 }
+
+const CLEANUP_FALLBACK_OUTCOMES = new Set([
+  "cloud_paused",
+  "cloud_cooldown",
+  "cloud_paused_during_cleanup",
+  "cleanup_timeout",
+  "cleanup_request_failed",
+  "cleanup_http_error",
+  "cleanup_redirect_rejected",
+  "cleanup_not_configured",
+  "cleanup_rejected",
+  "cleanup_failed",
+]);
+
+export function cleanupFallbackReason(
+  timing: DictationTiming | null | undefined,
+): string | null {
+  if (!timing) return null;
+  const reason = distinctCleanupReason(timing) ?? timing.outcome;
+  if (
+    CLEANUP_FALLBACK_OUTCOMES.has(timing.outcome) ||
+    CLEANUP_FALLBACK_OUTCOMES.has(reason) ||
+    reason.startsWith("cleanup_")
+  ) {
+    return reason;
+  }
+  return null;
+}

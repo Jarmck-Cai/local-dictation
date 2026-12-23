@@ -904,4 +904,53 @@ mod tests {
             Err("digits_changed")
         );
     }
+
+    #[test]
+    fn light_layout_allows_punctuation_questions_paragraphs_and_lists() {
+        assert_eq!(
+            validate_cleanup_text(
+                "请打开 Claude Code 然后运行测试可以吗",
+                "请打开 Claude Code，然后运行测试，可以吗？"
+            )
+            .as_deref(),
+            Ok("请打开 Claude Code，然后运行测试，可以吗？")
+        );
+        assert!(validate_cleanup_text(
+            "先核对端口。然后同步词表。最后再跑一遍回归",
+            "先核对端口。\n\n然后同步词表。最后再跑一遍回归。"
+        )
+        .is_ok());
+        assert!(validate_cleanup_text(
+            "首先检查日志 其次核对缓存 最后发布",
+            "1. 检查日志\n2. 核对缓存\n3. 发布"
+        )
+        .is_ok());
+        assert_eq!(
+            validate_cleanup_text("请第一时间通知我", "请第一时间通知我。").as_deref(),
+            Ok("请第一时间通知我。")
+        );
+        assert_eq!(
+            validate_cleanup_text("他得了第一名", "他得了第一名。").as_deref(),
+            Ok("他得了第一名。")
+        );
+    }
+
+    #[test]
+    fn light_layout_still_rejects_fact_changes_and_expansion() {
+        assert_eq!(
+            validate_cleanup_text("预算是 1200 元", "预算是 1500 元。"),
+            Err("digits_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("不要重启服务", "重启服务。"),
+            Err("meaning_markers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text(
+                "先讨论",
+                "先讨论。接下来制定实施计划并完成所有功能，然后进行部署。"
+            ),
+            Err("unexpected_expansion")
+        );
+    }
 }

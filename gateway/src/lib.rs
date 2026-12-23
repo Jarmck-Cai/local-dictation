@@ -32,6 +32,30 @@ pub const DEFAULT_CLEANUP_TIMEOUT_MS: u64 = 8_000;
 const MAX_CLEANUP_BODY_BYTES: usize = 256 * 1024;
 const MAX_CLEANUP_RAW_BYTES: usize = 64 * 1024;
 
+fn parse_env_flag(name: &str) -> Result<bool, String> {
+    match std::env::var(name).as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0" | "") => Ok(false),
+        Ok("1") => Ok(true),
+        _ => Err(format!("{name} must be 0 or 1")),
+    }
+}
+
+/// Internal ASR trial/grouping stays independent from cloud cleanup.
+/// Cleanup is withheld only when the trial is on *and* the operator explicitly
+/// sets `GATEWAY_TRIAL_DISABLE_CLEANUP=1`.
+pub(crate) fn cleanup_model_from_trial(
+    internal_trial: bool,
+    trial_disable_cleanup: bool,
+    configured_model: &str,
+) -> Option<String> {
+    let trimmed = configured_model.trim();
+    if trimmed.is_empty() || (internal_trial && trial_disable_cleanup) {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 pub struct GatewayConfig {
     pub bind_addr: String,
     pub db_path: PathBuf,
@@ -82,10 +106,11 @@ impl GatewayConfig {
             Ok("1") => true,
             _ => return Err("GATEWAY_INTERNAL_ASR_TRIAL must be 0 or 1".into()),
         };
+        let trial_disable_cleanup = parse_env_flag("GATEWAY_TRIAL_DISABLE_CLEANUP")?;
         let openai_cleanup_model = std::env::var("OPENAI_CLEANUP_MODEL")
             .unwrap_or_else(|_| DEFAULT_OPENAI_CLEANUP_MODEL.to_string());
-        let openai_cleanup_model = (!internal_trial && !openai_cleanup_model.trim().is_empty())
-            .then(|| openai_cleanup_model.trim().to_owned());
+        let openai_cleanup_model =
+            cleanup_model_from_trial(internal_trial, trial_disable_cleanup, &openai_cleanup_model);
         let openai_monthly_budget = monthly_budget::MonthlyBudget::from_env()?;
 
         let max_audio_bytes = std::env::var("GATEWAY_MAX_AUDIO_BYTES")
@@ -165,7 +190,7 @@ impl GatewayConfig {
     }
 
     pub fn cleanup_configured(&self) -> bool {
-        !self.internal_trial && self.openai_api_key.is_some() && self.openai_cleanup_model.is_some()
+        self.openai_api_key.is_some() && self.openai_cleanup_model.is_some()
     }
 
     pub fn batch_asr_configured(&self) -> bool {
@@ -857,5 +882,46 @@ mod monthly_gateway_tests {
             .unwrap()
             .contains("openai_monthly_budget_exhausted"));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod cleanup_trial_decoupling_tests {
+    use super::*;
+
+    #[test]
+    fn internal_trial_keeps_cleanup_unless_explicitly_disabled() {
+        assert_eq!(
+            cleanup_model_from_trial(true, false, "gpt-6-luna").as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(cleanup_model_from_trial(true, true, "gpt-6-luna"), None);
+        assert_eq!(
+            cleanup_model_from_trial(false, true, "gpt-6-luna").as_deref(),
+            Some("gpt-6-luna")
+        );
+        assert_eq!(cleanup_model_from_trial(false, false, "  "), None);
+    }
+
+    #[test]
+    fn cleanup_configured_ignores_internal_trial_flag() {
+        let registry = TokenRegistry::parse("desktop=qsgw_desktop_test_token_12345").unwrap();
+        let config = GatewayConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            db_path: ":memory:".into(),
+            tokens: registry,
+            openai_api_key: SecretString::new("fake-openai-key"),
+            openai_base_url: DEFAULT_OPENAI_BASE_URL.into(),
+            openai_asr_model: DEFAULT_OPENAI_ASR_MODEL.into(),
+            openai_realtime_asr_model: Some(DEFAULT_OPENAI_REALTIME_ASR_MODEL.into()),
+            openai_cleanup_model: Some(DEFAULT_OPENAI_CLEANUP_MODEL.into()),
+            batch_asr: None,
+            openai_monthly_budget: None,
+            internal_trial: true,
+            max_audio_bytes: DEFAULT_MAX_AUDIO_BYTES,
+            asr_timeout_ms: DEFAULT_ASR_TIMEOUT_MS,
+            cleanup_timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
+        };
+        assert!(config.cleanup_configured());
     }
 }

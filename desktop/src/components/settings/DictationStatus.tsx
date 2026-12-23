@@ -222,6 +222,22 @@ export const DictationStatus = ({ atTop }: { atTop: boolean }) => {
             {t("dictation.status.fallback")}
           </p>
         )}
+        {config?.mode === "cloud" && paused && (
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <p role="status" className="text-xs text-warning">
+              {t("dictation.cloud.pausedNotice")}
+            </p>
+            <button
+              type="button"
+              className="text-xs underline"
+              onClick={() => {
+                void dictationApi.setCloudPaused(false).then(setCloud);
+              }}
+            >
+              {t("dictation.cloud.resume")}
+            </button>
+          </div>
+        )}
         <div
           id={helpId}
           hidden={!showHelp}

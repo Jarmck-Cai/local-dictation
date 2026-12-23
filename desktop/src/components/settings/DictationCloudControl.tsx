@@ -109,38 +109,47 @@ export const DictationCloudControl = () => {
       )
     : 0;
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 py-1">
-      <p role="status" aria-live="polite" className="text-sm">
-        {failed
-          ? t("dictation.cloud.loadFailed")
-          : state
-            ? t(`dictation.cloud.states.${state}`, { seconds })
-            : t("common.loading")}
-      </p>
-      {failed ? (
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => setReload((value) => value + 1)}
-        >
-          {t("dictation.retry")}
-        </Button>
-      ) : (
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={busy || !snapshot}
-          onClick={toggle}
-        >
-          {t(
-            state === "manual" ||
-              state === "cooldown" ||
-              state === "nextRecording"
-              ? "dictation.cloud.resume"
-              : "dictation.cloud.pause",
-          )}
-        </Button>
-      )}
+    <div className="space-y-2 py-1">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p role="status" aria-live="polite" className="text-sm">
+          {failed
+            ? t("dictation.cloud.loadFailed")
+            : state
+              ? t(`dictation.cloud.states.${state}`, { seconds })
+              : t("common.loading")}
+        </p>
+        {failed ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => setReload((value) => value + 1)}
+          >
+            {t("dictation.retry")}
+          </Button>
+        ) : (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={busy || !snapshot}
+            onClick={toggle}
+          >
+            {t(
+              state === "manual" ||
+                state === "cooldown" ||
+                state === "nextRecording"
+                ? "dictation.cloud.resume"
+                : "dictation.cloud.pause",
+            )}
+          </Button>
+        )}
+      </div>
+      {state === "manual" ||
+      state === "cooldown" ||
+      state === "nextRecording" ? (
+        <p className="text-xs text-text/70">
+          {t("dictation.cloud.pausedNotice")}
+        </p>
+      ) : null}
     </div>
   );
 };

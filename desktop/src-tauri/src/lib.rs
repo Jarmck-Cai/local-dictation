@@ -11,6 +11,7 @@ mod clipboard;
 mod cloud_gateway;
 mod commands;
 mod desktop_resources;
+mod dictation_capture_policy;
 mod dictation_cleanup;
 mod dictation_lifecycle;
 mod dictation_metrics;

@@ -78,6 +78,22 @@ fn idle_chunks_are_discarded_without_reaching_the_recording() {
 }
 
 #[test]
+fn disabled_vad_keeps_untrimmed_silence_and_speech_frames() {
+    let mut processor = CaptureProcessor::new(16_000, None, None, None, Instant::now());
+    let (ready_tx, _ready_rx) = mpsc::channel();
+    processor.begin_recording(VadPolicy::Disabled, ready_tx);
+    processor.process_raw_chunk(&[0.0; 480], ChunkDisposition::Capture);
+    processor.process_raw_chunk(&[0.2; 480], ChunkDisposition::Capture);
+    let samples = processor.finish_recording();
+    let stats = processor.stats();
+    assert_eq!(samples.len(), 960);
+    assert_eq!(stats.vad_policy, VadPolicy::Disabled);
+    assert_eq!(stats.captured_samples, 960);
+    assert_eq!(stats.emitted_samples, 960);
+    assert!(stats.received_input);
+}
+
+#[test]
 fn shutdown_is_processed_without_audio_samples() {
     let (_producer, consumer) = RingBuffer::<f32>::new(48_000);
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -89,6 +105,7 @@ fn shutdown_is_processed_without_audio_samples() {
             cmd_rx,
             Arc::new(CaptureTransportState::default()),
             Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(super::CaptureStats::default())),
         );
         let _ = done_tx.send(());
     });
@@ -256,6 +273,7 @@ fn repeated_start_stop_cycles_resume_capture_without_leaking_samples() {
             cmd_rx,
             consumer_transport,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(super::CaptureStats::default())),
         );
     });
 
@@ -361,6 +379,7 @@ fn missing_callback_at_stop_marks_stream_for_rebuild_and_returns_samples() {
             cmd_rx,
             worker_transport,
             stream_error,
+            Arc::new(Mutex::new(super::CaptureStats::default())),
         );
     });
 
