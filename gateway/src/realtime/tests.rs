@@ -119,6 +119,7 @@ async fn expect_realtime_replay(stall_handshake: bool, openai_first: bool) {
         openai_asr_model: crate::DEFAULT_OPENAI_ASR_MODEL.into(),
         openai_realtime_asr_model: Some(crate::DEFAULT_OPENAI_REALTIME_ASR_MODEL.into()),
         openai_cleanup_model: None,
+        openai_cleanup_service_tier: crate::DEFAULT_OPENAI_CLEANUP_SERVICE_TIER.into(),
         batch_asr: Some(if openai_first {
             BatchAsrConfig::with_mock_openai_first()
         } else {

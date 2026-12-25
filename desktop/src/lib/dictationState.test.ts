@@ -3,6 +3,7 @@ import {
   SnapshotGuard,
   mergeTiming,
   cloudState,
+  cleanupFallbackReason,
   distinctCleanupReason,
   pasteErrorCode,
 } from "./dictationState";
@@ -212,6 +213,25 @@ assert.equal(
   distinctCleanupReason({ ...complete, cleanup_reason: "  " }),
   null,
 );
+assert.equal(
+  cleanupFallbackReason({ ...complete, outcome: "cloud_paused" }),
+  "cloud_paused",
+  "manual pause fallback stays visible",
+);
+assert.equal(
+  cleanupFallbackReason(timeoutAndPasteFailure),
+  "cleanup_timeout",
+  "cleanup timeout remains visible after a later paste failure",
+);
+assert.equal(
+  cleanupFallbackReason({
+    ...complete,
+    outcome: "ready",
+    cleanup_reason: "cleanup_not_configured",
+  }),
+  "cleanup_not_configured",
+);
+assert.equal(cleanupFallbackReason(complete), null);
 console.log(
   "dictation state: async response, timing reconciliation, and cooldown assertions passed",
 );

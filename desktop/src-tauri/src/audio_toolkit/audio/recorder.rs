@@ -46,10 +46,21 @@ struct CaptureTransportState {
     overrun_samples: AtomicU64,
 }
 
+/// Non-privacy capture counters for one finished recording.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureStats {
+    pub vad_policy: VadPolicy,
+    pub captured_samples: usize,
+    pub emitted_samples: usize,
+    pub received_input: bool,
+    pub dropped_samples: u64,
+}
+
 /// How 16 kHz mono frames should be filtered for one recording session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VadPolicy {
     /// Bypass VAD and forward every frame.
+    #[default]
     Disabled,
     /// Current offline-tuned VAD profile.
     Offline,
@@ -103,6 +114,7 @@ pub struct AudioRecorder {
     config_cache: Arc<Mutex<Option<(String, cpal::SupportedStreamConfig)>>>,
     /// Set by cpal when the active input stream can no longer capture.
     stream_error: Arc<AtomicBool>,
+    last_capture_stats: Arc<Mutex<CaptureStats>>,
 }
 
 impl AudioRecorder {
@@ -117,6 +129,7 @@ impl AudioRecorder {
             selected_channel: None,
             config_cache: Arc::new(Mutex::new(None)),
             stream_error: Arc::new(AtomicBool::new(false)),
+            last_capture_stats: Arc::new(Mutex::new(CaptureStats::default())),
         })
     }
 
@@ -200,6 +213,7 @@ impl AudioRecorder {
         let selected_channel = self.selected_channel;
         let config_cache = Arc::clone(&self.config_cache);
         let stream_error = Arc::clone(&self.stream_error);
+        let last_capture_stats = Arc::clone(&self.last_capture_stats);
 
         let worker = std::thread::spawn(move || {
             let transport = Arc::new(CaptureTransportState::default());
@@ -334,6 +348,7 @@ impl AudioRecorder {
                         cmd_rx,
                         transport,
                         Arc::clone(&stream_error),
+                        Arc::clone(&last_capture_stats),
                     );
                     drop(stream);
                 }
@@ -398,6 +413,13 @@ impl AudioRecorder {
         let (resp_tx, resp_rx) = mpsc::channel();
         tx.send(Cmd::Stop(resp_tx))?;
         Ok(resp_rx.recv()?)
+    }
+
+    pub fn last_capture_stats(&self) -> CaptureStats {
+        self.last_capture_stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default()
     }
 
     /// True when the active capture stream must be rebuilt.
@@ -636,7 +658,9 @@ fn handle_frame(
     vad: &Option<VadConfig>,
     audio_cb: &Option<AudioFrameCallback>,
     out_buf: &mut Vec<f32>,
+    captured_samples: &mut usize,
 ) {
+    *captured_samples = captured_samples.saturating_add(samples.len());
     let mut emit = |buf: &[f32]| {
         out_buf.extend_from_slice(buf);
         if let Some(cb) = audio_cb {
@@ -713,6 +737,9 @@ struct CaptureProcessor {
     // ---- recording-scoped: reset by `begin_recording` ------------------- //
     vad_policy: VadPolicy,
     processed_samples: Vec<f32>,
+    captured_samples: usize,
+    emitted_samples: usize,
+    received_input: bool,
     awaiting_first_captured_chunk: Option<Instant>,
     capture_ready_tx: Option<mpsc::Sender<()>>,
     total_dropped_samples: u64,
@@ -764,6 +791,9 @@ impl CaptureProcessor {
             first_chunk_logged: false,
             vad_policy: VadPolicy::Offline,
             processed_samples: Vec::new(),
+            captured_samples: 0,
+            emitted_samples: 0,
+            received_input: false,
             awaiting_first_captured_chunk: None,
             capture_ready_tx: None,
             total_dropped_samples: 0,
@@ -779,6 +809,9 @@ impl CaptureProcessor {
         self.overrun_warning_logged = false;
         self.vad_policy = policy;
         self.processed_samples.clear();
+        self.captured_samples = 0;
+        self.emitted_samples = 0;
+        self.received_input = false;
         self.visualizer.reset();
         self.frame_resampler.reset();
         if policy != VadPolicy::Disabled {
@@ -820,6 +853,9 @@ impl CaptureProcessor {
         if disposition == ChunkDisposition::Discard {
             return;
         }
+        if !raw.is_empty() {
+            self.received_input = true;
+        }
 
         if let Some(buckets) = self.visualizer.feed(raw) {
             if let Some(callback) = &self.level_cb {
@@ -835,6 +871,7 @@ impl CaptureProcessor {
                 &self.vad,
                 &self.audio_cb,
                 &mut self.processed_samples,
+                &mut self.captured_samples,
             )
         });
 
@@ -878,6 +915,7 @@ impl CaptureProcessor {
                 &self.vad,
                 &self.audio_cb,
                 &mut self.processed_samples,
+                &mut self.captured_samples,
             )
         });
 
@@ -907,7 +945,19 @@ impl CaptureProcessor {
                 self.total_dropped_samples
             );
         }
-        std::mem::take(&mut self.processed_samples)
+        let samples = std::mem::take(&mut self.processed_samples);
+        self.emitted_samples = samples.len();
+        samples
+    }
+
+    fn stats(&self) -> CaptureStats {
+        CaptureStats {
+            vad_policy: self.vad_policy,
+            captured_samples: self.captured_samples,
+            emitted_samples: self.emitted_samples,
+            received_input: self.received_input,
+            dropped_samples: self.total_dropped_samples,
+        }
     }
 }
 
@@ -917,6 +967,7 @@ fn run_consumer(
     cmd_rx: mpsc::Receiver<Cmd>,
     transport: Arc<CaptureTransportState>,
     stream_error: Arc<AtomicBool>,
+    last_capture_stats: Arc<Mutex<CaptureStats>>,
 ) {
     let mut recording = false;
     let mut stream_error_logged = false;
@@ -995,6 +1046,9 @@ fn run_consumer(
                         processor
                             .observe_overrun(transport.overrun_samples.swap(0, Ordering::AcqRel));
                         let samples = processor.finish_recording();
+                        if let Ok(mut stats) = last_capture_stats.lock() {
+                            *stats = processor.stats();
+                        }
                         if !pause_timed_out {
                             // Resume before stop() returns so an immediate recording
                             // cannot lose its first callback to this pause request.

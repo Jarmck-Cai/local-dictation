@@ -49,6 +49,18 @@ pub struct DictationTiming {
     pub cleanup_reason: Option<String>,
     #[serde(default)]
     pub resource_snapshots: Option<Vec<DictationResourceSnapshot>>,
+    #[serde(default)]
+    pub captured_samples: Option<u64>,
+    #[serde(default)]
+    pub emitted_samples: Option<u64>,
+    #[serde(default)]
+    pub leading_silence_ms: Option<u64>,
+    #[serde(default)]
+    pub trailing_silence_ms: Option<u64>,
+    #[serde(default)]
+    pub vad_policy: Option<String>,
+    #[serde(default)]
+    pub mic_open_without_frames: Option<bool>,
 }
 
 pub fn now_ms() -> u64 {
@@ -79,6 +91,12 @@ impl DictationTiming {
             outcome: "pending".into(),
             cleanup_reason: None,
             resource_snapshots: None,
+            captured_samples: None,
+            emitted_samples: None,
+            leading_silence_ms: None,
+            trailing_silence_ms: None,
+            vad_policy: None,
+            mic_open_without_frames: None,
         }
     }
 

@@ -45,7 +45,7 @@
 
 ### 内部转录试验与共享月度预算
 
-`GATEWAY_INTERNAL_ASR_TRIAL=1` 要求启用 `cloudflare_first` 或 `openai_first`，并启用 OpenAI 流式识别和共享月度预算。它按已有设备令牌的标签分组。使用 `cloudflare_first` 时，`desktop` 每次 WebSocket 录音各有一半概率走 Cloudflare 优先的整段路径或 OpenAI 流式，`laptop` 固定首选 OpenAI 流式。使用 `openai_first` 时，两台设备都首选 OpenAI 流式，日志分组为 `realtime_fixed`。试验期间服务端关闭文字整理。
+`GATEWAY_INTERNAL_ASR_TRIAL=1` 要求启用 `cloudflare_first` 或 `openai_first`，并启用 OpenAI 流式识别和共享月度预算。它按已有设备令牌的标签分组。使用 `cloudflare_first` 时，`desktop` 每次 WebSocket 录音各有一半概率走 Cloudflare 优先的整段路径或 OpenAI 流式，`laptop` 固定首选 OpenAI 流式。使用 `openai_first` 时，两台设备都首选 OpenAI 流式，日志分组为 `realtime_fixed`。试验开关只控制识别分流与分组统计，默认不关闭文字整理。只有同时设置 `GATEWAY_TRIAL_DISABLE_CLEANUP=1` 时，服务端才在试验期间停用云端整理。
 
 网关收到 `finish` 后，试验识别共享最多 5.2 秒，留到 5.5 秒发送终稿或错误。Cloudflare 首选组的阈值为 `2.5 秒 + 0.04 × 音频秒数`，上下限为 3 秒和 3.8 秒。超时后在剩余时间内尝试预算内的 OpenAI 整段。OpenAI 流式的收尾阈值为 1.8 秒。流式收尾超时或出错时，网关用当前连接内的音频尝试当前模式的整段备用线路。`openai_first` 会为 DeepSeek 分留时间。启用 `cloudflare_first` 时，流式的同连接备用沿用 Cloudflare 和 DeepSeek。网关线路都未返回时，客户端仍可发起原有的回退。
 

@@ -341,12 +341,12 @@ pub fn build_cleanup_system_prompt(
 ) -> String {
     let mut prompt = SYSTEM_PROMPT.to_string();
     prompt.push_str(match strength {
-        CleanupStrength::Faithful => "\n整理强度：贴近原话。主要修正标点和明确错词，保留大部分口语、填充词、重复及句式，不做语法润色。",
-        CleanupStrength::Light => "\n整理强度：轻整理。删除无意义的嗯、呃等填充词、重复和明确口误改口，合理断句，保留说话方式、句式及语气。",
-        CleanupStrength::Clear => "\n整理强度：清晰表达。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
+        CleanupStrength::Faithful => "\n整理强度：轻量排版。忠实原话，只做低干扰整理：自然补全并修正中英文标点（问句用问号，合并流式停顿造成的多余句号或逗号，规范中英混排空格与标点）；仅删除明显无意义的嗯、呃、啊等口水音和当场明确改口的废句。严禁同义改写、改语气、扩写、总结、翻译或回答问题。",
+        CleanupStrength::Light => "\n整理强度：标准整理。删除无意义的嗯、呃等填充词、重复和明确口误改口，合理断句，保留说话方式、句式及语气。",
+        CleanupStrength::Clear => "\n整理强度：清晰顺句。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
     });
     prompt.push_str(if natural_paragraphs {
-        "\n按内容关系合理断句并分自然段；主题或语义转折确有需要时才空行，不要每次停顿都分段。当说话人明确使用“第一、第二、第三”或“首先、其次、最后”或“一是、二是”等列举多项要点时，将其结构化为跨行 `1. / 2. / 3.` 有序列表；普通单句或“第一时间、第一名”等固定搭配绝不拆成列表，列表末尾不加多余空行。"
+        "\n按内容关系合理断句并分自然段；较长的多句内容在语义自然转折处才空一行，短句（一两句）保持紧凑单段，不要每次停顿都分段，结尾不加多余换行。当说话人明确使用“第一、第二、第三”、“首先、其次、最后”、“一是、二是”、“第 1 点、第 2 点”或 first/second 等列举多项要点时，将其结构化为跨行 `1. / 2. / 3.` 有序列表；转为列表时去掉条目标号后紧跟的重复口述序号词，例如输出 `2. 在排版上面...` 而不是 `2. 第二，在排版上面...`。明确的并列无序条目可合理换行或列点。普通单句或“第一时间、第一名、第一天、第二个方案、第2项”等固定搭配或正常语义词绝不拆成列表，也不得删改这些词，列表末尾不加多余空行。"
     } else {
         "\n合理断句，保留原有段落，不额外增加段落、空行或列表。"
     });
@@ -378,6 +378,7 @@ fn openai_cleanup_cost(
     instructions: &str,
     raw: &str,
     max_output_tokens: usize,
+    service_tier: &str,
 ) -> Result<u64, &'static str> {
     // UTF-8 byte count bounds the content token count. Allow for the fixed
     // system/user framing and stay within the Luna standard context price.
@@ -388,8 +389,14 @@ fn openai_cleanup_cost(
     if input_tokens > 272_000 {
         return Err("cleanup_budget_quote_too_large");
     }
-    // Quote even cache writes at their $0.125/M rate and output at $0.50/M.
-    Ok((input_tokens.div_ceil(8) + max_output_tokens.div_ceil(2)) as u64)
+    // Default quotes cache writes at $0.125/M and output at $0.50/M.
+    // Fast/priority use the official 2x rates: cache write $0.25/M, input
+    // $0.20/M, output $1.00/M. Input is quoted at the higher cache-write rate.
+    if matches!(service_tier, "fast" | "priority") {
+        Ok((input_tokens.div_ceil(4) + max_output_tokens) as u64)
+    } else {
+        Ok((input_tokens.div_ceil(8) + max_output_tokens.div_ceil(2)) as u64)
+    }
 }
 
 pub type ReserveOpenAiBudget<'a> = dyn Fn(u64) -> Result<(), &'static str> + Sync + 'a;
@@ -403,6 +410,7 @@ pub struct OpenAiCleanupRequest<'a> {
     pub natural_paragraphs: bool,
     pub terms: &'a [String],
     pub max_budget_ms: u64,
+    pub service_tier: &'a str,
     pub reserve_budget: Option<&'a ReserveOpenAiBudget<'a>>,
 }
 
@@ -419,22 +427,28 @@ pub async fn cleanup_openai(
         natural_paragraphs,
         terms,
         max_budget_ms,
+        service_tier,
         reserve_budget,
     } = req;
     let budget_ms = policy::cleanup_budget_ms(raw, max_budget_ms);
     let instructions = build_cleanup_system_prompt(strength, natural_paragraphs, terms);
     let max_output_tokens = token_limit(raw);
-    let mut payload = json!({
+    let payload = json!({
         "model": model,
         "store": false,
         "reasoning": {"effort": "none"},
         "max_output_tokens": max_output_tokens,
         "instructions": &instructions,
         "input": [{"role": "user", "content": raw}],
+        "service_tier": service_tier,
     });
     if let Some(reserve) = reserve_budget {
-        payload["service_tier"] = json!("default");
-        reserve(openai_cleanup_cost(&instructions, raw, max_output_tokens)?)?;
+        reserve(openai_cleanup_cost(
+            &instructions,
+            raw,
+            max_output_tokens,
+            service_tier,
+        )?)?;
     }
 
     let endpoint = format!("{}/responses", base_url.trim_end_matches('/'));
@@ -467,6 +481,14 @@ pub async fn cleanup_openai(
     let bytes =
         read_bounded_body(&mut response, "cleanup_timeout", "cleanup_request_failed").await?;
     let body: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_response")?;
+    if let Some(returned_tier) = body.get("service_tier").and_then(Value::as_str) {
+        if matches!(
+            returned_tier,
+            "default" | "fast" | "priority" | "auto" | "flex"
+        ) {
+            log::info!("cleanup_upstream_service_tier={returned_tier}");
+        }
+    }
     let candidate = completed_output_text(&body)?;
     policy::validate_cleanup_text(raw, &candidate)
 }
@@ -560,9 +582,11 @@ mod cleanup_tests {
 
     #[test]
     fn cleanup_cost_counts_utf8_bytes_and_ceil_prices_for_both_sides() {
-        assert_eq!(openai_cleanup_cost("语音稿", "A", 3), Ok(20));
+        assert_eq!(openai_cleanup_cost("语音稿", "A", 3, "default"), Ok(20));
+        assert_eq!(openai_cleanup_cost("语音稿", "A", 3, "fast"), Ok(38));
+        assert_eq!(openai_cleanup_cost("语音稿", "A", 3, "priority"), Ok(38));
         assert_eq!(
-            openai_cleanup_cost("语音", &"A".repeat(272_000), 3),
+            openai_cleanup_cost("语音", &"A".repeat(272_000), 3, "default"),
             Err("cleanup_budget_quote_too_large")
         );
     }
@@ -577,14 +601,14 @@ mod cleanup_tests {
             axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
                 let already_reserved = upstream_reservation.load(Ordering::SeqCst);
                 async move {
-                    assert_eq!(body["service_tier"], "default");
+                    assert_eq!(body["service_tier"], "fast");
                     assert_eq!(body["max_output_tokens"], 512);
                     assert_eq!(body["input"][0]["content"], RAW);
                     let instructions = body["instructions"].as_str().unwrap();
                     assert!(instructions.contains("测试词"));
                     let quoted_input =
-                        ((instructions.len() + RAW.len() + 128) * 125).div_ceil(1000);
-                    assert_eq!(already_reserved, quoted_input as u64 + 256);
+                        ((instructions.len() + RAW.len() + 128) * 250).div_ceil(1000);
+                    assert_eq!(already_reserved, quoted_input as u64 + 512);
                     axum::Json(json!({
                         "status": "completed",
                         "output": [{
@@ -616,11 +640,72 @@ mod cleanup_tests {
                 natural_paragraphs: true,
                 terms: &["测试词".to_owned()],
                 max_budget_ms: 5_000,
+                service_tier: "fast",
                 reserve_budget: Some(&reserve),
             },
         )
         .await;
         server.abort();
         assert_eq!(result, Ok(RAW.to_owned()));
+    }
+
+    #[tokio::test]
+    async fn cleanup_request_always_sends_configured_service_tier() {
+        const RAW: &str = "测试原始转录。";
+        let app = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["service_tier"], "priority");
+                axum::Json(json!({
+                    "status": "completed",
+                    "service_tier": "priority",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": RAW}]
+                    }],
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = cleanup_openai(
+            &reqwest::Client::new(),
+            OpenAiCleanupRequest {
+                base_url: &base_url,
+                api_key: &SecretString::new("test-key").unwrap(),
+                model: "gpt-6-luna",
+                raw: RAW,
+                strength: CleanupStrength::Faithful,
+                natural_paragraphs: true,
+                terms: &[],
+                max_budget_ms: 5_000,
+                service_tier: "priority",
+                reserve_budget: None,
+            },
+        )
+        .await;
+        server.abort();
+        assert_eq!(result, Ok(RAW.to_owned()));
+    }
+
+    #[test]
+    fn faithful_prompt_is_light_layout_without_rewriting() {
+        let prompt = build_cleanup_system_prompt(CleanupStrength::Faithful, true, &[]);
+        assert!(prompt.contains("轻量排版"));
+        assert!(prompt.contains("严禁同义改写"));
+        assert!(prompt.contains("第一时间、第一名、第一天"));
+        assert!(prompt.contains("1. / 2. / 3."));
+        assert!(prompt.contains("2. 在排版上面"));
+        assert!(prompt.contains("第二个方案"));
+        assert!(prompt.contains("第2项"));
+        assert!(prompt.contains("问句用问号"));
+        let light = build_cleanup_system_prompt(CleanupStrength::Light, true, &[]);
+        assert!(light.contains("标准整理"));
+        let clear = build_cleanup_system_prompt(CleanupStrength::Clear, false, &[]);
+        assert!(clear.contains("清晰顺句"));
+        assert!(clear.contains("不额外增加段落"));
     }
 }

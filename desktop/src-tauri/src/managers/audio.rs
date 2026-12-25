@@ -4,7 +4,7 @@ use crate::audio_toolkit::{
         frames_for_duration_ms, EarshotVad, SmoothedVad, VAD_OFFLINE_HANGOVER_MS, VAD_ONSET_MS,
         VAD_PREFILL_MS, VAD_STREAMING_HANGOVER_MS,
     },
-    AudioRecorder, SileroVad, VadPolicy, VoiceActivityDetector,
+    AudioRecorder, CaptureStats, SileroVad, VadPolicy, VoiceActivityDetector,
 };
 use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
@@ -316,6 +316,7 @@ pub struct AudioRecordingManager {
     /// so the retry re-enumerates. The system-default case is never cached —
     /// the recorder resolves the current default itself, cheaply.
     cached_device: Arc<Mutex<Option<(String, cpal::Device)>>>,
+    last_capture_stats: Arc<Mutex<CaptureStats>>,
 }
 
 impl AudioRecordingManager {
@@ -348,6 +349,7 @@ impl AudioRecordingManager {
             recording_active: Arc::new(AtomicBool::new(false)),
             capture_generation: Arc::new(AtomicU64::new(0)),
             cached_device: Arc::new(Mutex::new(None)),
+            last_capture_stats: Arc::new(Mutex::new(CaptureStats::default())),
         };
 
         // Always-on?  Open immediately.
@@ -921,7 +923,13 @@ impl AudioRecordingManager {
                         // This is only the explicit user setting; streaming VAD must not add
                         // hidden post-release capture time.
                         let settings = get_settings(&self.app_handle);
-                        let buffer_ms = settings.extra_recording_buffer_ms;
+                        let cloud_first_ordinary =
+                            crate::cloud_gateway::should_defer_startup_model_load(&self.app_handle);
+                        let buffer_ms =
+                            crate::dictation_capture_policy::effective_release_buffer_ms(
+                                settings.extra_recording_buffer_ms,
+                                cloud_first_ordinary,
+                            );
                         if buffer_ms > 0 {
                             debug!(
                                 "Extra recording buffer: sleeping {}ms before stopping",
@@ -941,7 +949,12 @@ impl AudioRecordingManager {
 
                         if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
                             match rec.stop() {
-                                Ok(buf) => buf,
+                                Ok(buf) => {
+                                    if let Ok(mut stats) = self.last_capture_stats.lock() {
+                                        *stats = rec.last_capture_stats();
+                                    }
+                                    buf
+                                }
                                 Err(e) => {
                                     error!("stop() failed: {e}");
                                     Vec::new()
@@ -991,6 +1004,13 @@ impl AudioRecordingManager {
             _ => None,
         }
     }
+    pub fn last_capture_stats(&self) -> CaptureStats {
+        self.last_capture_stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default()
+    }
+
     pub fn is_recording(&self) -> bool {
         // Lock-free: mirrors the `state` {Recording, Stopping} membership via
         // an atomic maintained by `set_state()`. Polled from the webview/main

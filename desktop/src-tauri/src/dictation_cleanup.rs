@@ -51,8 +51,8 @@ pub enum CleanupMode {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "lowercase")]
 pub enum CleanupStrength {
-    Faithful,
     #[default]
+    Faithful,
     Light,
     Clear,
 }
@@ -81,7 +81,7 @@ impl Default for DictationConfig {
             local_base_url: "http://127.0.0.1:8080/v1".into(),
             local_model: "local".into(),
             timeout_ms: 8_000,
-            strength: CleanupStrength::Light,
+            strength: CleanupStrength::Faithful,
             natural_paragraphs: true,
         }
     }
@@ -408,7 +408,7 @@ impl CleanupSession {
         self.config
             .as_ref()
             .map(|config| (config.strength, config.natural_paragraphs))
-            .unwrap_or((CleanupStrength::Light, true))
+            .unwrap_or((CleanupStrength::Faithful, true))
     }
 
     pub(crate) fn begin_gateway_cleanup(
@@ -510,6 +510,15 @@ pub(crate) async fn cleanup_with_session(
         emit_status(app, "ready", None);
         return outcome;
     }
+    if config.mode == CleanupMode::Cloud
+        && config.strength == CleanupStrength::Faithful
+        && policy::short_utterance_fast_path(raw)
+    {
+        outcome.reason = Some("short_utterance_fast_path");
+        outcome.elapsed_ms = 0;
+        emit_status(app, "ready", None);
+        return outcome;
+    }
     outcome.budget_ms = if config.mode == CleanupMode::Cloud {
         cloud_policy::cleanup_budget_ms(raw)
     } else {
@@ -592,6 +601,7 @@ pub(crate) fn finish_gateway_cleanup(
             | "cleanup_upstream_timeout"
             | "cleanup_upstream_rate_limited",
         ) => cloud_policy::Completion::TransportFailure,
+        Some("short_utterance_fast_path") => cloud_policy::Completion::Success,
         Some(_) => cloud_policy::Completion::ResponseRejected,
         None => cloud_policy::Completion::Success,
     };
@@ -620,12 +630,12 @@ fn token_limit(raw: &str) -> usize {
 fn cleanup_prompt(config: &DictationConfig, terms: &[String]) -> String {
     let mut prompt = SYSTEM_PROMPT.to_string();
     prompt.push_str(match config.strength {
-        CleanupStrength::Faithful => "\n整理强度：贴近原话。主要修正标点和明确错词，保留大部分口语、填充词、重复及句式，不做语法润色。",
-        CleanupStrength::Light => "\n整理强度：轻整理。删除无意义的嗯、呃等填充词、重复和明确口误，合理断句，保留说话方式、句式及语气。",
-        CleanupStrength::Clear => "\n整理强度：清晰表达。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
+        CleanupStrength::Faithful => "\n整理强度：轻量排版。忠实原话，只做低干扰整理：自然补全并修正中英文标点（问句用问号，合并流式停顿造成的多余句号或逗号，规范中英混排空格与标点）；仅删除明显无意义的嗯、呃、啊等口水音和当场明确改口的废句。严禁同义改写、改语气、扩写、总结、翻译或回答问题。",
+        CleanupStrength::Light => "\n整理强度：标准整理。删除无意义的嗯、呃等填充词、重复和明确口误，合理断句，保留说话方式、句式及语气。",
+        CleanupStrength::Clear => "\n整理强度：清晰顺句。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
     });
     prompt.push_str(if config.natural_paragraphs {
-        "\n按内容关系合理断句并分自然段；主题或语义转折确有需要时才空行，不要每次停顿都分段。当说话人明确使用“第一、第二、第三”或“首先、其次、最后”等列举多项要点时，可结构化为跨行 1. / 2. / 3. 有序列表；普通单句或“第一时间、第一名”等固定搭配绝不拆成列表。"
+        "\n按内容关系合理断句并分自然段；较长的多句内容在语义自然转折处才空一行，短句（一两句）保持紧凑单段，不要每次停顿都分段，结尾不加多余换行。当说话人明确使用“第一、第二、第三”、“首先、其次、最后”、“一是、二是”、“第 1 点、第 2 点”或 first/second 等列举多项要点时，可结构化为跨行 1. / 2. / 3. 有序列表；转为列表时去掉条目标号后紧跟的重复口述序号词，例如输出 2. 在排版上面... 而不是 2. 第二，在排版上面...。明确的并列无序条目可合理换行或列点。普通单句或“第一时间、第一名、第一天、第二个方案、第2项”等固定搭配或正常语义词绝不拆成列表，也不得删改这些词。"
     } else {
         "\n合理断句，保留原有段落，不额外增加段落、空行或列表。"
     });
@@ -907,7 +917,7 @@ mod tests {
                     local_base_url: format!("http://localhost:{}/v1", address.port()),
                     local_model: "fake-local".into(),
                     timeout_ms: 500,
-                    strength: CleanupStrength::Light,
+                    strength: CleanupStrength::Faithful,
                     natural_paragraphs: true,
                 }),
                 gateway: Err("cloud_not_requested"),
@@ -957,16 +967,31 @@ mod tests {
     }
 
     #[test]
-    fn old_config_migrates_to_light_and_natural_paragraphs_without_losing_route() {
+    fn old_config_migrates_to_light_layout_and_natural_paragraphs_without_losing_route() {
         let config: DictationConfig = serde_json::from_value(json!({
             "mode": "local", "local_base_url": "http://localhost:8080/v1",
             "local_model": "existing", "timeout_ms": 5_000,
         }))
         .unwrap();
         assert!(config.mode == CleanupMode::Local);
-        assert!(config.strength == CleanupStrength::Light);
+        assert!(config.strength == CleanupStrength::Faithful);
         assert!(config.natural_paragraphs);
         assert_eq!(config.timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn saved_light_and_clear_strengths_are_preserved() {
+        for strength in ["light", "clear"] {
+            let config: DictationConfig = serde_json::from_value(json!({
+                "mode": "cloud", "local_base_url": "http://localhost:8080/v1",
+                "local_model": "existing", "timeout_ms": 5_000, "strength": strength,
+            }))
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(config.strength).unwrap(),
+                json!(strength)
+            );
+        }
     }
 
     #[test]
@@ -993,6 +1018,13 @@ mod tests {
             assert!(!prompt.contains("ignore"));
             assert!(prompt.contains("分自然段"));
         }
+        let faithful = cleanup_prompt(&DictationConfig::default(), &[]);
+        assert!(faithful.contains("轻量排版"));
+        assert!(faithful.contains("第一时间、第一名、第一天"));
+        assert!(faithful.contains("2. 在排版上面"));
+        assert!(faithful.contains("第二个方案"));
+        assert!(faithful.contains("第2项"));
+        assert!(faithful.contains("严禁同义改写"));
         let config = DictationConfig {
             natural_paragraphs: false,
             ..DictationConfig::default()

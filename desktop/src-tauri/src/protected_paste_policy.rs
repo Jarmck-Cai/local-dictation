@@ -1,5 +1,5 @@
 //! Pure control flow for the protected paste transaction. No OS access.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const CANCELLED: &str = "manual_paste_cancelled";
 pub(crate) const INJECTION_FAILED: &str = "manual_paste_injection_failed";
@@ -287,11 +287,15 @@ pub(crate) fn transact_with_preflight_and_retention<P: Provider>(
     if is_cancelled() {
         return Err(CANCELLED.into());
     }
+    let prepare_started = Instant::now();
     provider.prepare_cancellable(text, &is_cancelled)?;
     if is_cancelled() {
         return Err(CANCELLED.into());
     }
     // Publish can fail after EmptyClipboard: even that path must settle.
+    let mut prepare_ms = 0u128;
+    let mut inject_ms = 0u128;
+    let mut wait_read_ms = 0u128;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         provider.publish()?;
         if is_cancelled() {
@@ -327,6 +331,8 @@ pub(crate) fn transact_with_preflight_and_retention<P: Provider>(
                 return Err(BEGIN_BUSY);
             }
         }
+        prepare_ms = prepare_started.elapsed().as_millis();
+        let inject_started = Instant::now();
         inject().map_err(|error| match error.as_str() {
             CANCELLED => CANCELLED,
             "keys_held" => "keys_held",
@@ -335,29 +341,44 @@ pub(crate) fn transact_with_preflight_and_retention<P: Provider>(
             _ => INJECTION_FAILED,
         })?;
         provider.mark_injected();
-        loop {
+        inject_ms = inject_started.elapsed().as_millis();
+        let wait_started = Instant::now();
+        let wait_result = loop {
             if is_cancelled() {
-                return Err(CANCELLED);
+                break Err(CANCELLED);
             }
             let observed = provider.observe()?;
             if finished(provider.elapsed(), observed) {
                 if is_cancelled() {
-                    return Err(CANCELLED);
+                    break Err(CANCELLED);
                 }
                 let delivered = observed.read
                     || observed
                         .pre_rendered_for
                         .is_some_and(|quiet| quiet >= PRE_RENDERED_QUIET);
-                return Ok(delivered && !observed.ownership_lost);
+                break Ok(delivered && !observed.ownership_lost);
             }
             provider.pause();
-        }
+        };
+        wait_read_ms = wait_started.elapsed().as_millis();
+        wait_result
     }))
     .unwrap_or(Err(INJECTION_FAILED));
+    if prepare_ms == 0 {
+        prepare_ms = prepare_started.elapsed().as_millis();
+    }
     // A restore failure must never be hidden by a read receipt or input error.
-    provider
-        .settle(retention.should_retain(&outcome), &is_cancelled)
-        .map_err(String::from)?;
+    let restore_started = Instant::now();
+    let settle = provider.settle(retention.should_retain(&outcome), &is_cancelled);
+    let restore_ms = restore_started.elapsed().as_millis();
+    log::info!(
+        "paste_stages prepare_ms={} inject_ms={} wait_read_ms={} restore_ms={}",
+        prepare_ms,
+        inject_ms,
+        wait_read_ms,
+        restore_ms
+    );
+    settle.map_err(String::from)?;
     outcome
         .map(|read| read && !provider.ownership_lost())
         .map_err(String::from)

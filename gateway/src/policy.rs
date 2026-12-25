@@ -72,6 +72,8 @@ pub fn validate_cleanup_text(raw: &str, candidate: &str) -> Result<String, &'sta
     }) {
         return Err("unexpected_controls");
     }
+    let stripped = strip_repeated_spoken_list_labels(text);
+    let text = stripped.as_str();
     if !numbers_preserved_or_valid_spoken_list(raw, text) {
         return Err("digits_changed");
     }
@@ -93,6 +95,127 @@ pub fn validate_cleanup_text(raw: &str, candidate: &str) -> Result<String, &'sta
         return Err("technical_tokens_changed");
     }
     Ok(normalize_output(text))
+}
+
+/// Conservative line-start cleanup for `N. 第二，正文` leftovers after list
+/// formatting. Only strips when the matching spoken ordinal is immediately
+/// followed by punctuation/separator and remaining body text.
+pub fn strip_repeated_spoken_list_labels(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        out.push_str(&strip_repeated_spoken_list_label_line(line));
+    }
+    out
+}
+
+fn strip_repeated_spoken_list_label_line(line: &str) -> String {
+    let Some((number, rest)) = parse_ordered_list_line(line) else {
+        return line.to_string();
+    };
+    let Some(body) = strip_matching_spoken_ordinal(number, rest) else {
+        return line.to_string();
+    };
+    let prefix_len = line.len().saturating_sub(rest.len());
+    format!("{}{}", &line[..prefix_len], body)
+}
+
+fn strip_matching_spoken_ordinal(number: usize, rest: &str) -> Option<&str> {
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let after_marker = spoken_ordinal_prefix(number, rest)?;
+    let after_marker = after_marker.trim_start_matches([' ', '\t']);
+    let body = take_after_list_separator(after_marker)?;
+    let body = body.trim_start_matches([' ', '\t']);
+    body.chars().any(|ch| !ch.is_whitespace()).then_some(body)
+}
+
+fn spoken_ordinal_prefix(number: usize, text: &str) -> Option<&str> {
+    if let Some(after_di) = text.strip_prefix('第') {
+        let after_di = after_di.trim_start_matches([' ', '\t']);
+        if let Some(word) = CHINESE_ORDINALS.get(number.saturating_sub(1)) {
+            if let Some(rest) = after_di.strip_prefix(*word) {
+                return Some(strip_optional_point_classifier(rest));
+            }
+        }
+        let digits = after_di.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after_di[..digits].parse::<usize>().ok() == Some(number) {
+            return Some(strip_optional_point_classifier(&after_di[digits..]));
+        }
+    }
+    let transitional = match number {
+        1 => &["首先", "一是"][..],
+        2 => &["其次", "二是"][..],
+        3 => &["三是"][..],
+        _ => &[][..],
+    };
+    for cue in transitional {
+        if let Some(rest) = text.strip_prefix(*cue) {
+            return Some(rest);
+        }
+    }
+    if let Some(word) = ENGLISH_ORDINALS.get(number.saturating_sub(1)) {
+        let end = text.bytes().take_while(u8::is_ascii_alphabetic).count();
+        if end > 0 && text[..end].eq_ignore_ascii_case(word) {
+            return Some(&text[end..]);
+        }
+    }
+    None
+}
+
+fn strip_optional_point_classifier(text: &str) -> &str {
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    trimmed.strip_prefix('点').unwrap_or(trimmed)
+}
+
+fn take_after_list_separator(text: &str) -> Option<&str> {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(',' | '，' | ';' | '；' | '、' | ':' | '：' | '.' | '。') => Some(chars.as_str()),
+        Some(ch) if ch.is_whitespace() => Some(text.trim_start()),
+        _ => None,
+    }
+}
+
+/// Cloud faithful cleanup can skip Luna for very short, single-line utterances
+/// that have no list or self-correction cues.
+pub fn short_utterance_fast_path(raw: &str) -> bool {
+    if raw.contains(['\n', '\r']) {
+        return false;
+    }
+    let compact: String = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let count = compact.chars().count();
+    if count == 0 || count > 15 {
+        return false;
+    }
+    let lower = compact.to_ascii_lowercase();
+    const LIST_CUES: &[&str] = &[
+        "第一", "第二", "第三", "首先", "其次", "一是", "二是", "三是", "1.", "2.", "3.", "1、",
+        "2、", "3、", "first", "second", "third",
+    ];
+    const CORRECTION_CUES: &[&str] = &[
+        "不对",
+        "改成",
+        "我是说",
+        "重新说",
+        "其实不是",
+        "sorry",
+        "actually",
+    ];
+    if LIST_CUES
+        .iter()
+        .any(|cue| compact.contains(cue) || lower.contains(cue))
+    {
+        return false;
+    }
+    if CORRECTION_CUES
+        .iter()
+        .any(|cue| compact.contains(cue) || lower.contains(cue))
+    {
+        return false;
+    }
+    true
 }
 
 fn numbers_preserved_or_valid_spoken_list(raw: &str, candidate: &str) -> bool {
@@ -903,5 +1026,105 @@ mod tests {
             validate_cleanup_text("第一检查配置，第二运行测试", "1. 检查配置\n3. 运行测试"),
             Err("digits_changed")
         );
+    }
+
+    #[test]
+    fn light_layout_allows_punctuation_questions_paragraphs_and_lists() {
+        assert_eq!(
+            validate_cleanup_text(
+                "请打开 Claude Code 然后运行测试可以吗",
+                "请打开 Claude Code，然后运行测试，可以吗？"
+            )
+            .as_deref(),
+            Ok("请打开 Claude Code，然后运行测试，可以吗？")
+        );
+        assert!(validate_cleanup_text(
+            "先核对端口。然后同步词表。最后再跑一遍回归",
+            "先核对端口。\n\n然后同步词表。最后再跑一遍回归。"
+        )
+        .is_ok());
+        assert!(validate_cleanup_text(
+            "首先检查日志 其次核对缓存 最后发布",
+            "1. 检查日志\n2. 核对缓存\n3. 发布"
+        )
+        .is_ok());
+        assert_eq!(
+            validate_cleanup_text("请第一时间通知我", "请第一时间通知我。").as_deref(),
+            Ok("请第一时间通知我。")
+        );
+        assert_eq!(
+            validate_cleanup_text("他得了第一名", "他得了第一名。").as_deref(),
+            Ok("他得了第一名。")
+        );
+    }
+
+    #[test]
+    fn light_layout_still_rejects_fact_changes_and_expansion() {
+        assert_eq!(
+            validate_cleanup_text("预算是 1200 元", "预算是 1500 元。"),
+            Err("digits_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("不要重启服务", "重启服务。"),
+            Err("meaning_markers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text(
+                "先讨论",
+                "先讨论。接下来制定实施计划并完成所有功能，然后进行部署。"
+            ),
+            Err("unexpected_expansion")
+        );
+    }
+
+    #[test]
+    fn strips_repeated_spoken_ordinals_after_numeric_list_labels() {
+        assert_eq!(
+            strip_repeated_spoken_list_labels("2. 第二，在排版上面"),
+            "2. 在排版上面"
+        );
+        assert_eq!(
+            strip_repeated_spoken_list_labels("1. 第一、测试"),
+            "1. 测试"
+        );
+        assert_eq!(
+            validate_cleanup_text(
+                "第一，先核对端口。第二，在排版上面补标点",
+                "1. 第一、先核对端口\n2. 第二，在排版上面补标点"
+            )
+            .as_deref(),
+            Ok("1. 先核对端口\n2. 在排版上面补标点")
+        );
+        assert_eq!(
+            strip_repeated_spoken_list_labels("2. 第二个方案先保留"),
+            "2. 第二个方案先保留"
+        );
+        assert_eq!(
+            strip_repeated_spoken_list_labels("1. 第一时间处理告警"),
+            "1. 第一时间处理告警"
+        );
+        assert_eq!(
+            strip_repeated_spoken_list_labels("2. 第2项预算先不动"),
+            "2. 第2项预算先不动"
+        );
+    }
+
+    #[test]
+    fn short_utterance_fast_path_covers_chinese_and_english_bounds() {
+        assert!(short_utterance_fast_path("打开设置"));
+        assert!(short_utterance_fast_path("Open the file"));
+        assert!(short_utterance_fast_path("一二三四五六七八九十一二三四五"));
+        assert!(!short_utterance_fast_path(
+            "一二三四五六七八九十一二三四五六"
+        ));
+        assert!(!short_utterance_fast_path("Please open the file"));
+        assert!(!short_utterance_fast_path("先核对\n再同步"));
+        assert!(!short_utterance_fast_path("第一检查端口"));
+        assert!(!short_utterance_fast_path("首先打开设置"));
+        assert!(!short_utterance_fast_path("1. 打开设置"));
+        assert!(!short_utterance_fast_path("不对改成明天"));
+        assert!(!short_utterance_fast_path("sorry wait"));
+        assert!(!short_utterance_fast_path("actually open it"));
+        assert!(!short_utterance_fast_path("   "));
     }
 }
