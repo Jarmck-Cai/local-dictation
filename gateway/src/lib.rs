@@ -26,6 +26,7 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_OPENAI_ASR_MODEL: &str = "gpt-transcribe";
 pub const DEFAULT_OPENAI_REALTIME_ASR_MODEL: &str = "gpt-live-transcribe";
 pub const DEFAULT_OPENAI_CLEANUP_MODEL: &str = "gpt-6-luna";
+pub const DEFAULT_OPENAI_CLEANUP_SERVICE_TIER: &str = "fast";
 pub const DEFAULT_MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_ASR_TIMEOUT_MS: u64 = 20_000;
 pub const DEFAULT_CLEANUP_TIMEOUT_MS: u64 = 8_000;
@@ -43,6 +44,17 @@ fn parse_env_flag(name: &str) -> Result<bool, String> {
 /// Internal ASR trial/grouping stays independent from cloud cleanup.
 /// Cleanup is withheld only when the trial is on *and* the operator explicitly
 /// sets `GATEWAY_TRIAL_DISABLE_CLEANUP=1`.
+pub fn parse_cleanup_service_tier(raw: Option<&str>) -> Result<String, String> {
+    let value = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_OPENAI_CLEANUP_SERVICE_TIER);
+    match value {
+        "default" | "fast" | "priority" => Ok(value.to_string()),
+        _ => Err("OPENAI_CLEANUP_SERVICE_TIER must be default, fast, or priority".into()),
+    }
+}
+
 pub(crate) fn cleanup_model_from_trial(
     internal_trial: bool,
     trial_disable_cleanup: bool,
@@ -65,6 +77,7 @@ pub struct GatewayConfig {
     pub openai_asr_model: String,
     pub openai_realtime_asr_model: Option<String>,
     pub openai_cleanup_model: Option<String>,
+    pub openai_cleanup_service_tier: String,
     pub batch_asr: Option<batch_asr::BatchAsrConfig>,
     pub openai_monthly_budget: Option<monthly_budget::MonthlyBudget>,
     pub internal_trial: bool,
@@ -112,6 +125,9 @@ impl GatewayConfig {
         let openai_cleanup_model =
             cleanup_model_from_trial(internal_trial, trial_disable_cleanup, &openai_cleanup_model);
         let openai_monthly_budget = monthly_budget::MonthlyBudget::from_env()?;
+        let openai_cleanup_service_tier = parse_cleanup_service_tier(
+            std::env::var("OPENAI_CLEANUP_SERVICE_TIER").ok().as_deref(),
+        )?;
 
         let max_audio_bytes = std::env::var("GATEWAY_MAX_AUDIO_BYTES")
             .ok()
@@ -138,6 +154,7 @@ impl GatewayConfig {
             openai_asr_model,
             openai_realtime_asr_model,
             openai_cleanup_model,
+            openai_cleanup_service_tier,
             batch_asr: batch_asr::BatchAsrConfig::from_env()?,
             openai_monthly_budget,
             internal_trial,
@@ -713,6 +730,16 @@ impl DictateResponse {
             self.fallback_reason = Some("cleanup_not_configured".into());
             return;
         }
+        if strength == CleanupStrength::Faithful
+            && policy::short_utterance_fast_path(&self.raw_text)
+        {
+            self.cleanup_ms = 0;
+            self.fallback_reason = Some("short_utterance_fast_path".into());
+            log::info!(
+                "dictate_cleanup_skip device={device_id} cleanup_ms=0 reason=short_utterance_fast_path"
+            );
+            return;
+        }
 
         let (Some(api_key), Some(model)) = (
             state.config.openai_api_key.as_ref(),
@@ -739,6 +766,7 @@ impl DictateResponse {
                     natural_paragraphs,
                     terms: &terms,
                     max_budget_ms: state.config.cleanup_timeout_ms,
+                    service_tier: &state.config.openai_cleanup_service_tier,
                     reserve_budget: state.config.openai_monthly_budget.as_ref().map(|_| {
                         &reserve_budget as &(dyn Fn(u64) -> Result<(), &'static str> + Sync)
                     }),
@@ -800,6 +828,7 @@ mod monthly_gateway_tests {
                 openai_asr_model: DEFAULT_OPENAI_ASR_MODEL.into(),
                 openai_realtime_asr_model: Some(DEFAULT_OPENAI_REALTIME_ASR_MODEL.into()),
                 openai_cleanup_model: Some(DEFAULT_OPENAI_CLEANUP_MODEL.into()),
+                openai_cleanup_service_tier: DEFAULT_OPENAI_CLEANUP_SERVICE_TIER.into(),
                 batch_asr: None,
                 openai_monthly_budget: monthly_budget::MonthlyBudget::from_values(
                     Some("0"),
@@ -904,6 +933,21 @@ mod cleanup_trial_decoupling_tests {
     }
 
     #[test]
+    fn cleanup_service_tier_defaults_to_fast_and_accepts_known_values() {
+        assert_eq!(parse_cleanup_service_tier(None).as_deref(), Ok("fast"));
+        assert_eq!(parse_cleanup_service_tier(Some("")).as_deref(), Ok("fast"));
+        assert_eq!(
+            parse_cleanup_service_tier(Some(" default ")).as_deref(),
+            Ok("default")
+        );
+        assert_eq!(
+            parse_cleanup_service_tier(Some("priority")).as_deref(),
+            Ok("priority")
+        );
+        assert!(parse_cleanup_service_tier(Some("flex")).is_err());
+    }
+
+    #[test]
     fn cleanup_configured_ignores_internal_trial_flag() {
         let registry = TokenRegistry::parse("desktop=qsgw_desktop_test_token_12345").unwrap();
         let config = GatewayConfig {
@@ -915,6 +959,7 @@ mod cleanup_trial_decoupling_tests {
             openai_asr_model: DEFAULT_OPENAI_ASR_MODEL.into(),
             openai_realtime_asr_model: Some(DEFAULT_OPENAI_REALTIME_ASR_MODEL.into()),
             openai_cleanup_model: Some(DEFAULT_OPENAI_CLEANUP_MODEL.into()),
+            openai_cleanup_service_tier: DEFAULT_OPENAI_CLEANUP_SERVICE_TIER.into(),
             batch_asr: None,
             openai_monthly_budget: None,
             internal_trial: true,

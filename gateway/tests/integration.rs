@@ -377,6 +377,8 @@ async fn spawn_gateway_with_cleanup_model(
         openai_asr_model: asr_model.to_string(),
         openai_realtime_asr_model: Some("gpt-live-transcribe".into()),
         openai_cleanup_model: cleanup_model.map(str::to_owned),
+        openai_cleanup_service_tier: local_dictation_gateway::DEFAULT_OPENAI_CLEANUP_SERVICE_TIER
+            .into(),
         batch_asr: None,
         openai_monthly_budget: None,
         internal_trial: false,

@@ -510,6 +510,15 @@ pub(crate) async fn cleanup_with_session(
         emit_status(app, "ready", None);
         return outcome;
     }
+    if config.mode == CleanupMode::Cloud
+        && config.strength == CleanupStrength::Faithful
+        && policy::short_utterance_fast_path(raw)
+    {
+        outcome.reason = Some("short_utterance_fast_path");
+        outcome.elapsed_ms = 0;
+        emit_status(app, "ready", None);
+        return outcome;
+    }
     outcome.budget_ms = if config.mode == CleanupMode::Cloud {
         cloud_policy::cleanup_budget_ms(raw)
     } else {
@@ -592,6 +601,7 @@ pub(crate) fn finish_gateway_cleanup(
             | "cleanup_upstream_timeout"
             | "cleanup_upstream_rate_limited",
         ) => cloud_policy::Completion::TransportFailure,
+        Some("short_utterance_fast_path") => cloud_policy::Completion::Success,
         Some(_) => cloud_policy::Completion::ResponseRejected,
         None => cloud_policy::Completion::Success,
     };
@@ -625,7 +635,7 @@ fn cleanup_prompt(config: &DictationConfig, terms: &[String]) -> String {
         CleanupStrength::Clear => "\n整理强度：清晰顺句。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
     });
     prompt.push_str(if config.natural_paragraphs {
-        "\n按内容关系合理断句并分自然段；较长的多句内容在语义自然转折处才空一行，短句（一两句）保持紧凑单段，不要每次停顿都分段，结尾不加多余换行。当说话人明确使用“第一、第二、第三”、“首先、其次、最后”、“一是、二是”、“第 1 点、第 2 点”或 first/second 等列举多项要点时，可结构化为跨行 1. / 2. / 3. 有序列表；明确的并列无序条目可合理换行或列点。普通单句或“第一时间、第一名、第一天”等固定搭配绝不拆成列表。"
+        "\n按内容关系合理断句并分自然段；较长的多句内容在语义自然转折处才空一行，短句（一两句）保持紧凑单段，不要每次停顿都分段，结尾不加多余换行。当说话人明确使用“第一、第二、第三”、“首先、其次、最后”、“一是、二是”、“第 1 点、第 2 点”或 first/second 等列举多项要点时，可结构化为跨行 1. / 2. / 3. 有序列表；转为列表时去掉条目标号后紧跟的重复口述序号词，例如输出 2. 在排版上面... 而不是 2. 第二，在排版上面...。明确的并列无序条目可合理换行或列点。普通单句或“第一时间、第一名、第一天、第二个方案、第2项”等固定搭配或正常语义词绝不拆成列表，也不得删改这些词。"
     } else {
         "\n合理断句，保留原有段落，不额外增加段落、空行或列表。"
     });
@@ -1011,6 +1021,9 @@ mod tests {
         let faithful = cleanup_prompt(&DictationConfig::default(), &[]);
         assert!(faithful.contains("轻量排版"));
         assert!(faithful.contains("第一时间、第一名、第一天"));
+        assert!(faithful.contains("2. 在排版上面"));
+        assert!(faithful.contains("第二个方案"));
+        assert!(faithful.contains("第2项"));
         assert!(faithful.contains("严禁同义改写"));
         let config = DictationConfig {
             natural_paragraphs: false,

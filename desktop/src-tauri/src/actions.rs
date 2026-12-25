@@ -125,6 +125,60 @@ pub(crate) struct ProcessedTranscription {
     pub gateway_asr_ms: Option<u64>,
 }
 
+async fn finish_wav_save(
+    wav_handle: tauri::async_runtime::JoinHandle<Result<(), anyhow::Error>>,
+    wav_path: &std::path::Path,
+    sample_count: usize,
+) -> bool {
+    match wav_handle.await {
+        Ok(Ok(())) => match crate::audio_toolkit::verify_wav_file(wav_path, sample_count) {
+            Ok(()) => true,
+            Err(e) => {
+                error!("WAV verification failed: {}", e);
+                false
+            }
+        },
+        Ok(Err(e)) => {
+            error!("Failed to save WAV file: {}", e);
+            false
+        }
+        Err(e) => {
+            error!("WAV save task panicked: {}", e);
+            false
+        }
+    }
+}
+
+fn persist_history_entry(
+    hm: &HistoryManager,
+    app: &AppHandle,
+    timing: &mut crate::dictation_metrics::DictationTiming,
+    file_name: String,
+    raw_text: String,
+    post_process_requested: bool,
+    post_processed_text: Option<String>,
+    post_process_prompt: Option<String>,
+) {
+    match hm.save_entry(
+        file_name,
+        raw_text,
+        post_process_requested,
+        post_processed_text,
+        post_process_prompt,
+    ) {
+        Ok(entry) => {
+            timing.history_id = Some(entry.id);
+            let learning_app = app.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if crate::vocabulary::observe_transcript(&learning_app, &entry).is_err() {
+                    log::warn!("Could not update vocabulary candidates");
+                }
+            });
+        }
+        Err(err) => error!("Failed to save history entry: {}", err),
+    }
+}
+
 fn processed_outcome(outcome: CleanupOutcome) -> ProcessedTranscription {
     // Persist both raw and final even when cleanup is off or falls back. No
     // provider payload, key, or user text enters a diagnostic/status field.
@@ -553,7 +607,9 @@ impl ShortcutAction for TranscribeAction {
                         .await
                         {
                             None => {
-                                let _ = wav_handle.await;
+                                let _ =
+                                    finish_wav_save(wav_handle, &wav_path_for_verify, sample_count)
+                                        .await;
                                 timing.asr_ms =
                                     crate::dictation_metrics::elapsed_ms(transcription_time);
                                 timing.outcome = "cancelled".into();
@@ -603,32 +659,10 @@ impl ShortcutAction for TranscribeAction {
                         res
                     };
 
-                    // Await WAV save and verify
-                    let wav_saved = match wav_handle.await {
-                        Ok(Ok(())) => {
-                            match crate::audio_toolkit::verify_wav_file(
-                                &wav_path_for_verify,
-                                sample_count,
-                            ) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    error!("WAV verification failed: {}", e);
-                                    false
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            error!("Failed to save WAV file: {}", e);
-                            false
-                        }
-                        Err(e) => {
-                            error!("WAV save task panicked: {}", e);
-                            false
-                        }
-                    };
-
                     if rm.was_cancelled_since(cancel_generation) {
                         debug!("Transcription operation cancelled before output handling");
+                        let _ =
+                            finish_wav_save(wav_handle, &wav_path_for_verify, sample_count).await;
                         timing.outcome = "cancelled".into();
                         timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                         crate::dictation_metrics::record(&ah, timing);
@@ -670,6 +704,12 @@ impl ShortcutAction for TranscribeAction {
                                     debug!(
                                         "Transcription operation cancelled during output handling"
                                     );
+                                    let _ = finish_wav_save(
+                                        wav_handle,
+                                        &wav_path_for_verify,
+                                        sample_count,
+                                    )
+                                    .await;
                                     timing.cleanup_ms =
                                         crate::dictation_metrics::elapsed_ms(cleanup_time);
                                     timing.outcome = "cancelled".into();
@@ -694,6 +734,9 @@ impl ShortcutAction for TranscribeAction {
 
                             if rm.was_cancelled_since(cancel_generation) {
                                 debug!("Transcription operation cancelled before paste");
+                                let _ =
+                                    finish_wav_save(wav_handle, &wav_path_for_verify, sample_count)
+                                        .await;
                                 timing.cleanup_ms = processed.cleanup_ms;
                                 timing.cleanup_budget_ms = processed.cleanup_budget_ms;
                                 timing.cleanup_reason = (!matches!(
@@ -701,6 +744,16 @@ impl ShortcutAction for TranscribeAction {
                                     "cleaned" | "off"
                                 ))
                                 .then(|| processed.cleanup_outcome.clone());
+                                persist_history_entry(
+                                    &hm,
+                                    &ah,
+                                    &mut timing,
+                                    file_name,
+                                    processed.raw_text,
+                                    processed.post_process_requested,
+                                    processed.post_processed_text,
+                                    processed.post_process_prompt,
+                                );
                                 timing.outcome = "cancelled".into();
                                 timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                                 crate::dictation_metrics::record(&ah, timing);
@@ -718,31 +771,21 @@ impl ShortcutAction for TranscribeAction {
                             timing.cleanup_reason =
                                 (!matches!(processed.cleanup_outcome.as_str(), "cleaned" | "off"))
                                     .then(|| processed.cleanup_outcome.clone());
-                            match hm.save_entry(
-                                file_name,
-                                processed.raw_text,
-                                processed.post_process_requested,
-                                processed.post_processed_text.clone(),
-                                processed.post_process_prompt.clone(),
-                            ) {
-                                Ok(entry) => {
-                                    timing.history_id = Some(entry.id);
-                                    let learning_app = ah.clone();
-                                    tauri::async_runtime::spawn_blocking(move || {
-                                        if crate::vocabulary::observe_transcript(
-                                            &learning_app,
-                                            &entry,
-                                        )
-                                        .is_err()
-                                        {
-                                            log::warn!("Could not update vocabulary candidates");
-                                        }
-                                    });
-                                }
-                                Err(err) => error!("Failed to save history entry: {}", err),
-                            }
 
                             if processed.final_text.is_empty() {
+                                let _ =
+                                    finish_wav_save(wav_handle, &wav_path_for_verify, sample_count)
+                                        .await;
+                                persist_history_entry(
+                                    &hm,
+                                    &ah,
+                                    &mut timing,
+                                    file_name,
+                                    processed.raw_text,
+                                    processed.post_process_requested,
+                                    processed.post_processed_text,
+                                    processed.post_process_prompt,
+                                );
                                 timing.outcome = "empty".into();
                                 timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                                 crate::dictation_metrics::record(&ah, timing);
@@ -752,59 +795,104 @@ impl ShortcutAction for TranscribeAction {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;
+                                let raw_text = processed.raw_text;
+                                let post_processed_text = processed.post_processed_text;
+                                let post_process_prompt = processed.post_process_prompt;
+                                let post_process_requested = processed.post_process_requested;
                                 let rm_for_paste = Arc::clone(&rm);
+                                let hm_for_paste = Arc::clone(&hm);
+                                let wav_path_for_paste = wav_path_for_verify.clone();
+                                let wav_slot = Arc::new(Mutex::new(Some(wav_handle)));
+                                let wav_slot_for_paste = Arc::clone(&wav_slot);
                                 let mut dispatch_failure_timing = timing.clone();
+                                let dispatch_file_name = file_name.clone();
+                                let dispatch_raw_text = raw_text.clone();
+                                let dispatch_post_processed_text = post_processed_text.clone();
+                                let dispatch_post_process_prompt = post_process_prompt.clone();
                                 paste_delivery::dispatch_automatic_paste(Arc::clone(&guard), |work| ah.run_on_main_thread(work).map_err(|error| error.to_string()), move || {
                                     if rm_for_paste.was_cancelled_since(cancel_generation) {
                                         timing.outcome = "cancelled".into();
-                                        timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
-                                        crate::dictation_metrics::record(&ah_clone, timing);
                                         debug!("Transcription operation cancelled before paste");
-                                        utils::hide_recording_overlay(&ah_clone);
-                                        set_tray_state(&ah_clone, TrayIconState::Idle);
-                                        return;
-                                    }
-
-                                    match utils::paste_cancellable(final_text, ah_clone.clone(), || rm_for_paste.was_cancelled_since(cancel_generation)) {
-                                        Ok(paste_delivery::Submission::Cancelled) => {
-                                            timing.outcome = "cancelled".into();
-                                            debug!("Transcription operation cancelled before key injection");
-                                        }
-                                        Ok(evidence) => {
-                                            match evidence {
-                                                paste_delivery::Submission::ClipboardReadObserved => timing.outcome = "paste_read_observed".into(),
-                                                paste_delivery::Submission::UnicodeSubmitted => timing.outcome = "unicode_input_submitted".into(),
-                                                _ => {},
+                                    } else {
+                                        match utils::paste_cancellable(final_text, ah_clone.clone(), || rm_for_paste.was_cancelled_since(cancel_generation)) {
+                                            Ok(paste_delivery::Submission::Cancelled) => {
+                                                timing.outcome = "cancelled".into();
+                                                debug!("Transcription operation cancelled before key injection");
                                             }
-                                            debug!("Input evidence {:?} in {:?}; target insertion is unconfirmed", evidence, paste_time.elapsed());
-                                            timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
-                                        }
-                                        Err(e) if e.code == "rdp_input_submitted_copy_failed" => {
-                                            timing.outcome = "unicode_input_submitted_copy_failed".into();
-                                            timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
-                                            warn!("Unicode input submitted; optional clipboard copy failed; not retrying");
-                                            emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
-                                        }
-                                        Err(e) if e.code == "automatic_paste_unconfirmed" || e.code == "rdp_input_uncertain" => {
-                                            timing.outcome = "paste_unconfirmed".into();
-                                            warn!("Automatic input is unconfirmed; not retrying");
-                                            emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
-                                        }
-                                        Err(e) if e.code == "automatic_paste_disabled" => {
-                                            timing.outcome = "paste_skipped".into();
-                                        }
-                                        Err(e) => {
-                                            timing.outcome = "paste_failed".into();
-                                            error!("Failed to paste transcription: {}", e.code);
-                                            emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
+                                            Ok(evidence) => {
+                                                match evidence {
+                                                    paste_delivery::Submission::ClipboardReadObserved => timing.outcome = "paste_read_observed".into(),
+                                                    paste_delivery::Submission::UnicodeSubmitted => timing.outcome = "unicode_input_submitted".into(),
+                                                    _ => {},
+                                                }
+                                                debug!("Input evidence {:?} in {:?}; target insertion is unconfirmed", evidence, paste_time.elapsed());
+                                                timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
+                                            }
+                                            Err(e) if e.code == "rdp_input_submitted_copy_failed" => {
+                                                timing.outcome = "unicode_input_submitted_copy_failed".into();
+                                                timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
+                                                warn!("Unicode input submitted; optional clipboard copy failed; not retrying");
+                                                emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
+                                            }
+                                            Err(e) if e.code == "automatic_paste_unconfirmed" || e.code == "rdp_input_uncertain" => {
+                                                timing.outcome = "paste_unconfirmed".into();
+                                                warn!("Automatic input is unconfirmed; not retrying");
+                                                emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
+                                            }
+                                            Err(e) if e.code == "automatic_paste_disabled" => {
+                                                timing.outcome = "paste_skipped".into();
+                                            }
+                                            Err(e) => {
+                                                timing.outcome = "paste_failed".into();
+                                                error!("Failed to paste transcription: {}", e.code);
+                                                emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
+                                            }
                                         }
                                     }
+                                    if let Some(wav_handle) =
+                                        wav_slot_for_paste.lock().ok().and_then(|mut slot| slot.take())
+                                    {
+                                        let _ = tauri::async_runtime::block_on(finish_wav_save(
+                                            wav_handle,
+                                            &wav_path_for_paste,
+                                            sample_count,
+                                        ));
+                                    }
+                                    persist_history_entry(
+                                        &hm_for_paste,
+                                        &ah_clone,
+                                        &mut timing,
+                                        file_name,
+                                        raw_text,
+                                        post_process_requested,
+                                        post_processed_text,
+                                        post_process_prompt,
+                                    );
                                     timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                                     crate::dictation_metrics::record(&ah_clone, timing);
                                     utils::hide_recording_overlay(&ah_clone);
                                     set_tray_state(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
+                                    if let Some(wav_handle) =
+                                        wav_slot.lock().ok().and_then(|mut slot| slot.take())
+                                    {
+                                        let _ = tauri::async_runtime::block_on(finish_wav_save(
+                                            wav_handle,
+                                            &wav_path_for_verify,
+                                            sample_count,
+                                        ));
+                                    }
+                                    persist_history_entry(
+                                        &hm,
+                                        &ah,
+                                        &mut dispatch_failure_timing,
+                                        dispatch_file_name,
+                                        dispatch_raw_text,
+                                        post_process_requested,
+                                        dispatch_post_processed_text,
+                                        dispatch_post_process_prompt,
+                                    );
                                     dispatch_failure_timing.outcome = "paste_failed".into();
                                     dispatch_failure_timing.total_ms = crate::dictation_metrics::elapsed_ms(stop_time);
                                     crate::dictation_metrics::record(&ah, dispatch_failure_timing);
@@ -837,6 +925,9 @@ impl ShortcutAction for TranscribeAction {
                             // Surface the failure to the UI (toast). The full
                             // message is also in handy.log via the line above.
                             let _ = ah.emit("transcription-error", err.to_string());
+                            let wav_saved =
+                                finish_wav_save(wav_handle, &wav_path_for_verify, sample_count)
+                                    .await;
                             // Save entry with empty text so user can retry
                             if wav_saved {
                                 if let Err(save_err) = hm.save_entry(

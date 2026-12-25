@@ -826,6 +826,9 @@ impl TextCleanupGateway {
             return Err("gateway_invalid_response");
         }
         if !wire.cleanup_applied {
+            if wire.fallback_reason.as_deref() == Some("short_utterance_fast_path") {
+                return Ok(raw.to_string());
+            }
             return Err(match wire.fallback_reason.as_deref() {
                 Some("cleanup_timeout" | "cleanup_upstream_timeout") => "cleanup_timeout",
                 Some("cleanup_request_failed" | "cleanup_upstream_unreachable") => {
@@ -1056,7 +1059,10 @@ pub(crate) async fn dictate_with_session(
                     _ => (false, blocked.or(Some("gateway_cleanup_unavailable"))),
                 };
                 let result = process_dictate_response(app, wire, authorized, reason, timeout_ms);
-                if matches!(result.cleanup_outcome.as_str(), "off" | "cleaned") {
+                if matches!(
+                    result.cleanup_outcome.as_str(),
+                    "off" | "cleaned" | "short_utterance_fast_path"
+                ) {
                     dictation_cleanup::emit_status(app, "ready", None);
                 } else {
                     dictation_cleanup::emit_status(app, "fallback", None);
@@ -1202,6 +1208,11 @@ fn process_dictate_response(
             Ok(valid) => (valid, "cleaned".to_string()),
             Err(guard_reason) => (prepared_raw.clone(), guard_reason.to_string()),
         }
+    } else if authorized && wire.fallback_reason.as_deref() == Some("short_utterance_fast_path") {
+        (
+            prepared_raw.clone(),
+            "short_utterance_fast_path".to_string(),
+        )
     } else {
         (
             prepared_raw.clone(),
