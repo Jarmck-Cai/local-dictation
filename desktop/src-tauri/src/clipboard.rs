@@ -817,6 +817,7 @@ pub(crate) fn paste_cancellable(
     // Windows automatic tasks use the synchronous protected transaction below,
     // including cancellation and restoration before the worker releases its guard.
     let mut clipboard_copied = false;
+    let _ = crate::protected_paste::take_last_paste_stages();
     paste_with_cancellation(text, app_handle, is_cancelled, false, &mut clipboard_copied).map_err(
         |code| PasteFailure {
             code,

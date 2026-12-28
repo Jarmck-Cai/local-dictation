@@ -37,8 +37,13 @@ END;
 "#;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
-fn storage(_: rusqlite::Error) -> &'static str {
-    "collected_terms_storage_unavailable"
+fn storage(error: rusqlite::Error) -> &'static str {
+    super::record_sqlite_diag(&error);
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => "collected_terms_sqlite_busy",
+        Some(rusqlite::ErrorCode::DatabaseLocked) => "collected_terms_sqlite_locked",
+        _ => "collected_terms_storage_unavailable",
+    }
 }
 
 #[derive(Debug)]
@@ -116,7 +121,7 @@ pub fn page(
 /// Deleted/replaced history discards the old task; no source body/hash is stored.
 pub fn observe_snapshot(db: &mut Connection, id: i64, source: &str) -> Result<bool> {
     let terms = super::collected_core::extract(source);
-    let tx = db.transaction().map_err(storage)?;
+    let tx = super::begin_history_write(db).map_err(storage)?;
     let current: Option<(String, i64)> = tx
         .query_row(
             "SELECT transcription_text,timestamp FROM transcription_history WHERE id=?1",
@@ -199,7 +204,7 @@ pub fn backfill_batch(db: &mut Connection, limit: u32) -> Result<usize> {
 }
 
 pub fn set_liked(db: &mut Connection, id: i64, liked: bool) -> Result<()> {
-    let tx = db.transaction().map_err(storage)?;
+    let tx = super::begin_history_write(db).map_err(storage)?;
     if tx
         .execute(
             "UPDATE collected_terms SET liked=?2 WHERE id=?1",
@@ -219,7 +224,7 @@ pub fn set_liked(db: &mut Connection, id: i64, liked: bool) -> Result<()> {
     tx.commit().map_err(storage)
 }
 pub fn set_deleted(db: &mut Connection, id: i64, deleted: bool) -> Result<()> {
-    let tx = db.transaction().map_err(storage)?;
+    let tx = super::begin_history_write(db).map_err(storage)?;
     if tx
         .execute(
             "UPDATE collected_terms SET deleted=?2 WHERE id=?1",

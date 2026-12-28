@@ -401,3 +401,106 @@ fn declarations_do_not_collect_code_variables_as_prose_terms() {
     assert!(terms.iter().any(|t| t == "SQLite"));
     assert!(!terms.iter().any(|t| t == "BadCode" || t == "OtherWord"));
 }
+
+fn file_db() -> (std::path::PathBuf, Connection) {
+    let path = std::env::temp_dir().join(format!(
+        "local-dictation-vocab-lock-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE transcription_history(id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, transcription_text TEXT NOT NULL, post_processed_text TEXT);",
+    )
+    .unwrap();
+    db.execute_batch(store::SCHEMA).unwrap();
+    db.execute_batch(store::MANAGEMENT_SCHEMA).unwrap();
+    db.execute_batch(collected::SCHEMA).unwrap();
+    (path, db)
+}
+
+#[test]
+fn sqlite_diag_records_busy_without_sql_or_transcript_text() {
+    let error = rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error {
+            code: rusqlite::ErrorCode::DatabaseBusy,
+            extended_code: 5,
+        },
+        Some("INSERT INTO collected_terms(term) VALUES('secret-term')".into()),
+    );
+    let diag = crate::vocabulary::sqlite_error_diag(&error);
+    assert!(diag.contains("DatabaseBusy"));
+    assert!(diag.contains("extended=5"));
+    assert!(!diag.contains("secret-term"));
+    assert!(!diag.contains("INSERT"));
+    assert!(!diag.contains("collected_terms"));
+}
+
+#[test]
+fn wal_and_busy_timeout_let_observe_wait_out_a_short_writer() {
+    let (path, setup) = file_db();
+    crate::vocabulary::configure_history_connection(&setup).unwrap();
+    let mode: String = setup
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode.to_lowercase(), "wal");
+    setup
+        .execute(
+            "INSERT INTO transcription_history VALUES(1,1,'Rust SQLite','AIOnlyFinal')",
+            [],
+        )
+        .unwrap();
+    drop(setup);
+
+    let holder = Connection::open(&path).unwrap();
+    crate::vocabulary::configure_history_connection(&holder).unwrap();
+    holder
+        .busy_timeout(std::time::Duration::from_millis(250))
+        .unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let waiter_path = path.clone();
+    let waiter = std::thread::spawn(move || {
+        let mut db = Connection::open(&waiter_path).unwrap();
+        crate::vocabulary::configure_history_connection(&db).unwrap();
+        collected::observe_snapshot(&mut db, 1, "Rust SQLite")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    holder.execute_batch("COMMIT").unwrap();
+    let observed = waiter.join().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("db-wal"));
+    let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    assert_eq!(observed, Ok(true));
+}
+
+#[test]
+fn short_busy_timeout_still_surfaces_sqlite_busy_code() {
+    let (path, setup) = file_db();
+    setup
+        .execute(
+            "INSERT INTO transcription_history VALUES(1,1,'Rust SQLite','AIOnlyFinal')",
+            [],
+        )
+        .unwrap();
+    setup.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let mut blocked = Connection::open(&path).unwrap();
+    blocked
+        .busy_timeout(std::time::Duration::from_millis(50))
+        .unwrap();
+    let error = collected::observe_snapshot(&mut blocked, 1, "Rust SQLite").unwrap_err();
+    setup.execute_batch("COMMIT").unwrap();
+    let diag = crate::vocabulary::take_sqlite_diag().unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        error == "collected_terms_sqlite_busy" || error == "collected_terms_sqlite_locked",
+        "{error}"
+    );
+    assert!(diag.contains("sqlite_failure"), "{diag}");
+    assert!(!diag.contains("Rust"));
+    assert!(!diag.contains("SQLite"));
+}

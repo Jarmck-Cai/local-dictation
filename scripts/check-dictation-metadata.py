@@ -27,6 +27,10 @@ mod tests {
         let row: DictationTiming = serde_json::from_str(OLD).unwrap();
         assert_eq!(row.recording_ms, None);
         assert!(row.resource_snapshots.is_none());
+        assert_eq!(row.paste_prepare_ms, None);
+        assert_eq!(row.paste_inject_ms, None);
+        assert_eq!(row.paste_wait_read_ms, None);
+        assert_eq!(row.paste_restore_ms, None);
     }
     #[test]
     fn new_duration_round_trips_without_changing_other_metadata() {

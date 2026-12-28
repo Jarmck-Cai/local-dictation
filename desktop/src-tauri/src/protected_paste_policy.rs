@@ -18,6 +18,31 @@ pub(crate) const OPEN_BACKOFF_MAX_STEP: Duration = Duration::from_millis(15);
 pub(crate) const PREFLIGHT_REFRESH_AGE: Duration = Duration::from_millis(50);
 pub(crate) const MAX_PREFLIGHT_ATTEMPTS: usize = 3;
 
+/// Numeric paste-stage durations only. Never clipboard bodies or window titles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PasteStages {
+    pub prepare_ms: u64,
+    pub inject_ms: u64,
+    pub wait_read_ms: u64,
+    pub restore_ms: u64,
+}
+
+thread_local! {
+    static LAST_PASTE_STAGES: std::cell::Cell<Option<PasteStages>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn take_last_paste_stages() -> Option<PasteStages> {
+    LAST_PASTE_STAGES.with(|slot| slot.replace(None))
+}
+
+fn store_paste_stages(stages: PasteStages) {
+    LAST_PASTE_STAGES.with(|slot| slot.set(Some(stages)));
+}
+
+fn millis_u64(value: u128) -> u64 {
+    value.min(u128::from(u64::MAX)) as u64
+}
+
 pub(crate) fn open_retry_delay(
     step: Duration,
     elapsed: Duration,
@@ -371,6 +396,12 @@ pub(crate) fn transact_with_preflight_and_retention<P: Provider>(
     let restore_started = Instant::now();
     let settle = provider.settle(retention.should_retain(&outcome), &is_cancelled);
     let restore_ms = restore_started.elapsed().as_millis();
+    store_paste_stages(PasteStages {
+        prepare_ms: millis_u64(prepare_ms),
+        inject_ms: millis_u64(inject_ms),
+        wait_read_ms: millis_u64(wait_read_ms),
+        restore_ms: millis_u64(restore_ms),
+    });
     log::info!(
         "paste_stages prepare_ms={} inject_ms={} wait_read_ms={} restore_ms={}",
         prepare_ms,
@@ -1280,5 +1311,27 @@ mod tests {
             Ok(false)
         );
         assert_eq!(changed_during_observe.current, "new user copy");
+    }
+
+    #[test]
+    fn records_numeric_paste_stages_without_clipboard_text() {
+        let _ = take_last_paste_stages();
+        let mut fake = clipboard();
+        fake.observed = true;
+        let result = transact_with_preflight(
+            &mut fake,
+            "synthetic-secret-clipboard-body",
+            || Ok(()),
+            || Ok(()),
+            || false,
+            false,
+        );
+        assert_eq!(result, Ok(true));
+        let stages = take_last_paste_stages().expect("paste stages");
+        assert!(stages.prepare_ms < 5_000);
+        assert!(stages.inject_ms < 5_000);
+        assert!(stages.wait_read_ms < 5_000);
+        assert!(stages.restore_ms < 5_000);
+        assert_eq!(take_last_paste_stages(), None);
     }
 }

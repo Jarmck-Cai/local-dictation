@@ -17,7 +17,64 @@ use crate::managers::history::HistoryEntry;
 use rusqlite::Connection;
 use serde::Serialize;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+
+/// Match the history writer: vocabulary work already runs off the paste path.
+pub(crate) const HISTORY_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+static HISTORY_DB_LOCK: Mutex<()> = Mutex::new(());
+thread_local! {
+    static LAST_SQLITE_DIAG: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn sqlite_error_diag(error: &rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            format!(
+                "sqlite_failure code={:?} extended={}",
+                failure.code, failure.extended_code
+            )
+        }
+        rusqlite::Error::SqliteSingleThreadedMode => "sqlite_single_threaded".into(),
+        rusqlite::Error::FromSqlConversionFailure(_, _, _) => "sqlite_from_sql_conversion".into(),
+        rusqlite::Error::IntegralValueOutOfRange(_, _) => "sqlite_integral_out_of_range".into(),
+        rusqlite::Error::Utf8Error(_) => "sqlite_utf8".into(),
+        rusqlite::Error::InvalidParameterName(_) => "sqlite_invalid_parameter_name".into(),
+        rusqlite::Error::InvalidPath(_) => "sqlite_invalid_path".into(),
+        rusqlite::Error::ExecuteReturnedResults => "sqlite_execute_returned_results".into(),
+        rusqlite::Error::QueryReturnedNoRows => "sqlite_query_returned_no_rows".into(),
+        rusqlite::Error::InvalidColumnIndex(_) => "sqlite_invalid_column_index".into(),
+        rusqlite::Error::InvalidColumnName(_) => "sqlite_invalid_column_name".into(),
+        rusqlite::Error::InvalidColumnType(_, _, _) => "sqlite_invalid_column_type".into(),
+        _ => "sqlite_other".into(),
+    }
+}
+
+pub(crate) fn record_sqlite_diag(error: &rusqlite::Error) {
+    LAST_SQLITE_DIAG.with(|slot| *slot.borrow_mut() = Some(sqlite_error_diag(error)));
+}
+
+pub(crate) fn take_sqlite_diag() -> Option<String> {
+    LAST_SQLITE_DIAG.with(|slot| slot.borrow_mut().take())
+}
+
+pub(crate) fn configure_history_connection(connection: &Connection) -> rusqlite::Result<()> {
+    connection.busy_timeout(HISTORY_BUSY_TIMEOUT)?;
+    // WAL lets history reads proceed while collected-term writers wait briefly
+    // instead of colliding on a rollback journal. Existing DELETE databases
+    // convert in place and remain readable by SQLite clients.
+    connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+    Ok(())
+}
+
+/// WAL deferred transactions take a read snapshot first; a later write then
+/// returns SQLITE_BUSY_SNAPSHOT immediately and ignores busy_timeout. Immediate
+/// transactions wait for the writer lock up to HISTORY_BUSY_TIMEOUT.
+pub(crate) fn begin_history_write(
+    connection: &mut Connection,
+) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+}
 
 pub(crate) const SCHEMA: &str = store::SCHEMA;
 pub(crate) const MANAGEMENT_SCHEMA: &str = store::MANAGEMENT_SCHEMA;
@@ -120,16 +177,25 @@ fn with_connection<T>(
     app: &AppHandle,
     operation: impl FnOnce(&mut Connection) -> store::Result<T>,
 ) -> Result<T, String> {
+    let _guard = HISTORY_DB_LOCK
+        .lock()
+        .map_err(|_| "vocabulary_storage_unavailable".to_owned())?;
     let path = crate::portable::app_data_dir(app)
         .map_err(|_| "vocabulary_storage_unavailable".to_owned())?
         .join("history.db");
-    let mut connection =
-        Connection::open(path).map_err(|_| "vocabulary_storage_unavailable".to_owned())?;
-    // A busy history writer must not introduce seconds of additional waiting.
-    connection
-        .busy_timeout(std::time::Duration::from_millis(250))
-        .map_err(|_| "vocabulary_storage_unavailable".to_owned())?;
-    operation(&mut connection).map_err(str::to_owned)
+    let mut connection = Connection::open(path).map_err(|error| {
+        record_sqlite_diag(&error);
+        "vocabulary_storage_unavailable".to_owned()
+    })?;
+    configure_history_connection(&connection).map_err(|error| {
+        record_sqlite_diag(&error);
+        "vocabulary_storage_unavailable".to_owned()
+    })?;
+    operation(&mut connection).map_err(|code| {
+        take_sqlite_diag()
+            .map(|diag| format!("{code} {diag}"))
+            .unwrap_or_else(|| code.to_owned())
+    })
 }
 
 async fn command(

@@ -1,7 +1,7 @@
 //! Pure text safety policy; kept free of platform and network dependencies.
 
 pub(crate) fn validate_cleanup_text(raw: &str, candidate: &str) -> Result<String, &'static str> {
-    let text = candidate.trim();
+    let text = unwrap_single_quote_wrapper(raw, candidate.trim());
     if text.is_empty()
         || text.contains("<think>")
         || text.contains("</think>")
@@ -126,8 +126,14 @@ fn take_after_list_separator(text: &str) -> Option<&str> {
     }
 }
 
-/// Cloud faithful cleanup can skip Luna for very short, single-line utterances
-/// that have no list or self-correction cues.
+/// Cloud faithful/light cleanup can skip Luna for very short, single-line
+/// utterances that have no list or self-correction cues. `clear` still runs.
+pub(crate) fn short_utterance_fast_path_for_strength(strength: &str, raw: &str) -> bool {
+    matches!(strength, "faithful" | "light") && short_utterance_fast_path(raw)
+}
+
+/// Conservative short-utterance detector. Strength gating lives in
+/// [`short_utterance_fast_path_for_strength`].
 pub(crate) fn short_utterance_fast_path(raw: &str) -> bool {
     if raw.contains(['\n', '\r']) {
         return false;
@@ -166,36 +172,44 @@ pub(crate) fn short_utterance_fast_path(raw: &str) -> bool {
     true
 }
 
+fn unwrap_single_quote_wrapper<'a>(raw: &str, text: &'a str) -> &'a str {
+    let raw = raw.trim_start();
+    for (open, close) in [('"', '"'), ('“', '”'), ('\'', '\''), ('‘', '’')] {
+        if raw.starts_with(open) {
+            continue;
+        }
+        if !(text.starts_with(open) && text.ends_with(close) && text.len() > open.len_utf8()) {
+            continue;
+        }
+        let inner = &text[open.len_utf8()..text.len() - close.len_utf8()];
+        if inner.contains(open) || inner.contains(close) || inner.trim().is_empty() {
+            continue;
+        }
+        return inner.trim();
+    }
+    text
+}
+
 fn numeric_fragments(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut fragments = Vec::new();
     let mut index = 0;
     while index < chars.len() {
+        if let Some((canonical, consumed)) = chinese_quantity_at(&chars, index) {
+            fragments.push(attach_numeric_affixes(
+                &chars,
+                index,
+                index + consumed,
+                canonical,
+            ));
+            index += consumed;
+            continue;
+        }
         if !chars[index].is_numeric() {
             index += 1;
             continue;
         }
-        let mut start = index;
-        while start > 0 && chars[start - 1].is_whitespace() {
-            start -= 1;
-        }
-        if start > 0
-            && matches!(
-                chars[start - 1],
-                '+' | '-' | '−' | '±' | '<' | '>' | '=' | '≤' | '≥'
-            )
-        {
-            while start > 0
-                && matches!(
-                    chars[start - 1],
-                    '+' | '-' | '−' | '±' | '<' | '>' | '=' | '≤' | '≥'
-                )
-            {
-                start -= 1;
-            }
-        } else {
-            start = index;
-        }
+        let value_start = index;
         index += 1;
         while index < chars.len() {
             if chars[index].is_numeric() {
@@ -215,19 +229,231 @@ fn numeric_fragments(text: &str) -> Vec<String> {
         if end < chars.len() && matches!(chars[end], '%' | '％') {
             index = end + 1;
         }
-        fragments.push(
-            chars[start..index]
-                .iter()
-                .filter(|c| !c.is_whitespace())
-                .map(|c| match c {
-                    '−' => '-',
-                    '％' => '%',
-                    other => *other,
-                })
-                .collect(),
-        );
+        let body: String = chars[value_start..index]
+            .iter()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| match c {
+                '−' => '-',
+                '％' => '%',
+                other => *other,
+            })
+            .collect();
+        fragments.push(attach_numeric_affixes(&chars, value_start, index, body));
     }
     fragments
+}
+
+fn attach_numeric_affixes(
+    chars: &[char],
+    value_start: usize,
+    value_end: usize,
+    body: String,
+) -> String {
+    let mut start = value_start;
+    while start > 0 && chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    if start > 0
+        && matches!(
+            chars[start - 1],
+            '+' | '-' | '−' | '±' | '<' | '>' | '=' | '≤' | '≥'
+        )
+    {
+        while start > 0
+            && matches!(
+                chars[start - 1],
+                '+' | '-' | '−' | '±' | '<' | '>' | '=' | '≤' | '≥'
+            )
+        {
+            start -= 1;
+        }
+        let prefix: String = chars[start..value_start]
+            .iter()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| if *c == '−' { '-' } else { *c })
+            .collect();
+        let suffix = if value_end > value_start
+            && chars[value_start..value_end]
+                .iter()
+                .any(|c| matches!(c, '%' | '％'))
+        {
+            ""
+        } else {
+            ""
+        };
+        format!("{prefix}{body}{suffix}")
+    } else {
+        body
+    }
+}
+
+fn chinese_digit_value(ch: char) -> Option<u32> {
+    Some(match ch {
+        '零' | '〇' => 0,
+        '一' => 1,
+        '二' | '两' => 2,
+        '三' => 3,
+        '四' => 4,
+        '五' => 5,
+        '六' => 6,
+        '七' => 7,
+        '八' => 8,
+        '九' => 9,
+        _ => return None,
+    })
+}
+
+fn is_chinese_numeral_char(ch: char) -> bool {
+    chinese_digit_value(ch).is_some() || matches!(ch, '十' | '百' | '千' | '万' | '亿')
+}
+
+fn is_numeric_classifier(ch: char) -> bool {
+    matches!(
+        ch,
+        '个' | '只'
+            | '条'
+            | '件'
+            | '张'
+            | '本'
+            | '台'
+            | '次'
+            | '遍'
+            | '回'
+            | '趟'
+            | '点'
+            | '分'
+            | '秒'
+            | '号'
+            | '月'
+            | '日'
+            | '年'
+            | '块'
+            | '元'
+            | '岁'
+            | '人'
+            | '位'
+            | '种'
+            | '类'
+            | '款'
+            | '项'
+            | '步'
+            | '名'
+            | '楼'
+            | '层'
+            | '页'
+            | '章'
+            | '节'
+            | '钟'
+            | '倍'
+    )
+}
+
+fn parse_chinese_number(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if start >= chars.len() || !is_chinese_numeral_char(chars[start]) {
+        return None;
+    }
+    let mut digit_end = start;
+    while digit_end < chars.len() && chinese_digit_value(chars[digit_end]).is_some() {
+        digit_end += 1;
+    }
+    if digit_end - start >= 2
+        && chars[start..digit_end]
+            .iter()
+            .all(|ch| chinese_digit_value(*ch).is_some())
+        && (digit_end == chars.len()
+            || !matches!(chars[digit_end], '十' | '百' | '千' | '万' | '亿'))
+    {
+        let digits: String = chars[start..digit_end]
+            .iter()
+            .map(|ch| char::from_digit(chinese_digit_value(*ch).unwrap(), 10).unwrap())
+            .collect();
+        let canonical = digits.trim_start_matches('0');
+        return Some((
+            if canonical.is_empty() {
+                "0".into()
+            } else {
+                canonical.into()
+            },
+            digit_end - start,
+        ));
+    }
+
+    let mut index = start;
+    let mut total: i64 = 0;
+    let mut section: i64 = 0;
+    let mut number: i64 = 0;
+    let mut saw = false;
+    while index < chars.len() {
+        if let Some(digit) = chinese_digit_value(chars[index]) {
+            number = i64::from(digit);
+            saw = true;
+            index += 1;
+            continue;
+        }
+        let unit = match chars[index] {
+            '十' => 10,
+            '百' => 100,
+            '千' => 1_000,
+            '万' => 10_000,
+            '亿' => 100_000_000,
+            _ => break,
+        };
+        saw = true;
+        if unit >= 10_000 {
+            section = (section
+                + if number == 0 && section == 0 {
+                    1
+                } else {
+                    number
+                })
+                * unit;
+            total += section;
+            section = 0;
+        } else {
+            section += (if number == 0 { 1 } else { number }) * unit;
+        }
+        number = 0;
+        index += 1;
+    }
+    if !saw {
+        return None;
+    }
+    Some(((total + section + number).to_string(), index - start))
+}
+
+fn chinese_quantity_at(chars: &[char], index: usize) -> Option<(String, usize)> {
+    let (canonical, len) = parse_chinese_number(chars, index)?;
+    if len == 0 {
+        return None;
+    }
+    if len >= 2 {
+        return Some((canonical, len));
+    }
+    let prev = index.checked_sub(1).and_then(|i| chars.get(i)).copied();
+    let next = chars.get(index + len).copied();
+    let next2 = chars.get(index + len + 1).copied();
+    if prev == Some('负') {
+        return Some((format!("-{canonical}"), len));
+    }
+    if prev == Some('第') {
+        return Some((canonical, len));
+    }
+    if chars[index] == '十' && next == Some('分') && next2 != Some('钟') {
+        return None;
+    }
+    if chars[index] == '一'
+        && matches!(
+            next,
+            Some('下' | '些' | '直' | '般' | '样' | '起' | '共' | '定' | '切' | '边' | '会')
+        )
+    {
+        return None;
+    }
+    if chars[index] == '一' && next == Some('点') && next2 != Some('钟') {
+        return None;
+    }
+    next.filter(|ch| is_numeric_classifier(*ch))
+        .map(|_| (canonical, len))
 }
 
 fn numbers_preserved_or_valid_spoken_list(raw: &str, candidate: &str) -> bool {
@@ -701,20 +927,69 @@ fn meaning_markers(text: &str) -> Vec<String> {
     // Keep markers in spoken order: equal counts alone miss a negation moved
     // from one person's action to another person's action.
     let mut markers = Vec::new();
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut index = 0;
     let mut word = String::new();
-    for c in normalized.chars() {
+    while index < chars.len() {
+        let c = chars[index];
         if c.is_ascii_alphabetic() || c == '\'' {
             word.push(c);
-        } else {
-            append_word(&mut markers, &word);
-            word.clear();
-            if "我你您他她它咱不没未无别莫勿".contains(c) {
-                markers.push(c.to_string());
-            }
+            index += 1;
+            continue;
         }
+        append_word(&mut markers, &word);
+        word.clear();
+        if let Some((marker, len)) = chinese_meaning_marker_at(&chars, index) {
+            if let Some(marker) = marker {
+                markers.push(marker.to_string());
+            }
+            index += len;
+            continue;
+        }
+        index += 1;
     }
     append_word(&mut markers, &word);
     markers
+}
+
+fn chinese_meaning_marker_at(
+    chars: &[char],
+    index: usize,
+) -> Option<(Option<&'static str>, usize)> {
+    const SKIP: &[&str] = &[
+        "不过", "特别", "别人", "别的", "其他", "其它", "未来", "不错", "无论", "无限", "无线",
+        "无聊", "无非", "未必", "无数", "非常", "别致",
+    ];
+    const PRONOUNS: &[(&str, &str)] = &[
+        ("我们", "we"),
+        ("咱们", "we"),
+        ("你们", "you"),
+        ("他们", "they"),
+        ("她们", "they"),
+        ("它们", "they"),
+        ("我", "i"),
+        ("你", "you"),
+        ("您", "you"),
+        ("他", "he"),
+        ("她", "she"),
+        ("它", "it"),
+        ("咱", "we"),
+    ];
+    const NEGATIONS: &[&str] = &[
+        "不要", "不能", "不会", "不是", "没有", "无法", "并非", "未", "别", "莫", "勿", "不", "没",
+        "无",
+    ];
+    let rest: String = chars[index..].iter().collect();
+    if let Some(skip) = SKIP.iter().find(|word| rest.starts_with(**word)) {
+        return Some((None, skip.chars().count()));
+    }
+    if let Some((word, marker)) = PRONOUNS.iter().find(|(word, _)| rest.starts_with(*word)) {
+        return Some((Some(*marker), word.chars().count()));
+    }
+    if let Some(word) = NEGATIONS.iter().find(|word| rest.starts_with(**word)) {
+        return Some((Some("neg"), word.chars().count()));
+    }
+    None
 }
 
 fn qualified_markers(text: &str) -> Vec<String> {
@@ -736,7 +1011,8 @@ fn qualified_markers(text: &str) -> Vec<String> {
         "would",
     ];
     const CHINESE: &[&str] = &[
-        "可能", "也许", "或许", "大概", "应该", "确定", "肯定", "如果", "除非", "只有", "否则",
+        "可能", "也许", "或许", "大概", "应该", "应当", "确定", "肯定", "如果", "除非", "只有",
+        "否则",
     ];
     let text = text.to_lowercase();
     let mut markers = Vec::new();
@@ -744,7 +1020,7 @@ fn qualified_markers(text: &str) -> Vec<String> {
     while offset < text.len() {
         let suffix = &text[offset..];
         if let Some(marker) = CHINESE.iter().find(|marker| suffix.starts_with(**marker)) {
-            markers.push(marker.to_string());
+            markers.push(canonical_qualifier(marker).to_string());
             offset += marker.len();
         } else if suffix.as_bytes()[0].is_ascii_alphabetic() {
             let length = suffix.bytes().take_while(u8::is_ascii_alphabetic).count();
@@ -758,6 +1034,15 @@ fn qualified_markers(text: &str) -> Vec<String> {
         }
     }
     markers
+}
+
+fn canonical_qualifier(marker: &str) -> &str {
+    match marker {
+        "可能" | "也许" | "或许" | "大概" => "maybe",
+        "应该" | "应当" => "should",
+        "确定" | "肯定" => "certain",
+        other => other,
+    }
 }
 
 fn technical_tokens(text: &str) -> Vec<String> {
@@ -968,13 +1253,16 @@ mod tests {
         for candidate in [
             "好的，以下是整理后的内容：\n正文",
             "Here's the transcript:\n正文",
-            "\"正文。\"",
         ] {
             assert!(
                 validate_cleanup_text("正文", candidate).is_err(),
                 "{candidate}"
             );
         }
+        assert_eq!(
+            validate_cleanup_text("正文", "\"正文。\"").as_deref(),
+            Ok("正文。")
+        );
     }
 
     #[test]
@@ -1356,5 +1644,75 @@ mod tests {
         assert!(!short_utterance_fast_path("sorry wait"));
         assert!(!short_utterance_fast_path("actually open it"));
         assert!(!short_utterance_fast_path("   "));
+        assert!(short_utterance_fast_path_for_strength(
+            "faithful",
+            "打开设置"
+        ));
+        assert!(short_utterance_fast_path_for_strength("light", "打开设置"));
+        assert!(!short_utterance_fast_path_for_strength("clear", "打开设置"));
+        assert!(!short_utterance_fast_path_for_strength(
+            "light",
+            "第一检查端口"
+        ));
+    }
+
+    #[test]
+    fn light_rewrites_keep_harmless_markers_and_chinese_quantities() {
+        for (raw, candidate) in [
+            ("不过我想先核对端口", "但是我想先核对端口。"),
+            ("这个特别重要", "这个很重要。"),
+            ("我们明天同步词表", "咱们明天同步词表。"),
+            ("你先看一下日志", "您先看一下日志。"),
+            ("其他方案先保留", "别的方案先保留。"),
+            ("三点开会", "3点开会。"),
+            ("两个方案都保留", "2个方案都保留。"),
+            ("十二个文件", "12个文件。"),
+            ("可能明天发布", "也许明天发布。"),
+        ] {
+            assert!(
+                validate_cleanup_text(raw, candidate).is_ok(),
+                "{raw} -> {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn still_rejects_real_negation_person_and_number_tampering() {
+        assert_eq!(
+            validate_cleanup_text("我们不要删除文件", "我们要删除文件。"),
+            Err("meaning_markers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("你不要保存，我要执行", "你要保存，我不要执行。"),
+            Err("meaning_markers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("我明天同步词表", "你明天同步词表。"),
+            Err("meaning_markers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("两个方案都保留", "3个方案都保留。"),
+            Err("digits_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("预算是 1200 元", "预算是 1500 元。"),
+            Err("digits_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("可能可以先讨论", "可以先讨论。"),
+            Err("qualifiers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("如果通过再开始", "通过再开始。"),
+            Err("qualifiers_changed")
+        );
+        assert_eq!(
+            validate_cleanup_text("正文", "```text\n正文\n```"),
+            Err("empty_or_unexpected_response")
+        );
+        assert_eq!(
+            validate_cleanup_text("正文", "{\"text\":\"正文\"}"),
+            Err("empty_or_unexpected_response")
+        );
     }
 }

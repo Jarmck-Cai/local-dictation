@@ -416,7 +416,16 @@ async fn realtime_dictation_returns_partial_before_finish_and_cleans_only_the_fi
         other => panic!("expected an authentication rejection, got {other:?}"),
     }
 
-    let mut socket = authenticated_stream(&stream_url).await;
+    let mut socket = stream_with_metadata(
+        &stream_url,
+        json!({
+            "language": "zh-CN",
+            "hint_terms": ["Rust"],
+            "cleanup_enabled": false,
+            "strength": "clear",
+        }),
+    )
+    .await;
     socket
         .send(Message::Binary([0xd0, 0x07].repeat(2400).into()))
         .await
@@ -603,7 +612,16 @@ async fn skipping_an_in_flight_cleanup_returns_raw_over_the_same_socket() {
     let upstream = spawn_mock_upstreams(upstream_log.clone()).await;
     let gateway = spawn_gateway(&upstream, "gpt-transcribe", 3_000).await;
     let stream = format!("{}/v1/dictate/stream", gateway.replace("http://", "ws://"));
-    let mut socket = authenticated_stream(&stream).await;
+    let mut socket = stream_with_metadata(
+        &stream,
+        json!({
+            "language": "zh-CN",
+            "hint_terms": ["Rust"],
+            "cleanup_enabled": false,
+            "strength": "clear",
+        }),
+    )
+    .await;
     send_test_audio(&mut socket).await;
     send_test_control(&mut socket, json!({"type":"finish", "cleanup_v1":true})).await;
     tokio::time::timeout(Duration::from_secs(2), requested.notified())

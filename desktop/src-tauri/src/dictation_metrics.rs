@@ -41,6 +41,14 @@ pub struct DictationTiming {
     pub asr_ms: u64,
     pub cleanup_ms: u64,
     pub paste_ms: Option<u64>,
+    #[serde(default)]
+    pub paste_prepare_ms: Option<u64>,
+    #[serde(default)]
+    pub paste_inject_ms: Option<u64>,
+    #[serde(default)]
+    pub paste_wait_read_ms: Option<u64>,
+    #[serde(default)]
+    pub paste_restore_ms: Option<u64>,
     pub total_ms: u64,
     pub cleanup_budget_ms: u64,
     pub mode: String,
@@ -85,6 +93,10 @@ impl DictationTiming {
             asr_ms: 0,
             cleanup_ms: 0,
             paste_ms: None,
+            paste_prepare_ms: None,
+            paste_inject_ms: None,
+            paste_wait_read_ms: None,
+            paste_restore_ms: None,
             total_ms: 0,
             cleanup_budget_ms: 0,
             mode: mode.into(),
@@ -270,5 +282,40 @@ mod tests {
         let timing: DictationTiming = serde_json::from_value(json).unwrap();
         assert!(timing.resource_snapshots.is_none());
         assert_eq!(timing.mode, "off");
+    }
+
+    #[test]
+    fn old_metadata_without_paste_stage_fields_remains_readable() {
+        let mut json = serde_json::to_value(DictationTiming::new("off")).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("paste_prepare_ms");
+        object.remove("paste_inject_ms");
+        object.remove("paste_wait_read_ms");
+        object.remove("paste_restore_ms");
+        let timing: DictationTiming = serde_json::from_value(json).unwrap();
+        assert_eq!(timing.paste_prepare_ms, None);
+        assert_eq!(timing.paste_inject_ms, None);
+        assert_eq!(timing.paste_wait_read_ms, None);
+        assert_eq!(timing.paste_restore_ms, None);
+        assert_eq!(timing.mode, "off");
+    }
+
+    #[test]
+    fn paste_stage_fields_round_trip_as_optional_numbers() {
+        let mut timing = DictationTiming::new("cloud");
+        timing.paste_ms = Some(612);
+        timing.paste_prepare_ms = Some(18);
+        timing.paste_inject_ms = Some(4);
+        timing.paste_wait_read_ms = Some(480);
+        timing.paste_restore_ms = Some(22);
+        let stored = serde_json::to_value(&timing).unwrap();
+        assert_eq!(stored["paste_prepare_ms"], 18);
+        assert_eq!(stored["paste_inject_ms"], 4);
+        assert_eq!(stored["paste_wait_read_ms"], 480);
+        assert_eq!(stored["paste_restore_ms"], 22);
+        assert!(stored.get("clipboard").is_none());
+        let restored: DictationTiming = serde_json::from_value(stored).unwrap();
+        assert_eq!(restored.paste_wait_read_ms, Some(480));
+        assert_eq!(restored.paste_ms, Some(612));
     }
 }
