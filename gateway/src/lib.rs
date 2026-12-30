@@ -730,9 +730,14 @@ impl DictateResponse {
             self.fallback_reason = Some("cleanup_not_configured".into());
             return;
         }
-        if strength == CleanupStrength::Faithful
-            && policy::short_utterance_fast_path(&self.raw_text)
-        {
+        if policy::short_utterance_fast_path_for_strength(
+            match strength {
+                CleanupStrength::Faithful => "faithful",
+                CleanupStrength::Light => "light",
+                CleanupStrength::Clear => "clear",
+            },
+            &self.raw_text,
+        ) {
             self.cleanup_ms = 0;
             self.fallback_reason = Some("short_utterance_fast_path".into());
             log::info!(
@@ -871,7 +876,7 @@ mod monthly_gateway_tests {
         let cleanup = http
             .post(format!("http://{gateway_address}/v1/cleanup"))
             .bearer_auth(token)
-            .json(&serde_json::json!({"raw_text": "Synthetic input."}))
+            .json(&serde_json::json!({"raw_text": "Synthetic cleanup input for budget."}))
             .send()
             .await
             .unwrap()

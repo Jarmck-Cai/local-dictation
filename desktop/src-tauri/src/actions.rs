@@ -24,6 +24,16 @@ use tauri::{AppHandle, Emitter};
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+fn apply_paste_stages(timing: &mut crate::dictation_metrics::DictationTiming) {
+    let Some(stages) = crate::protected_paste::take_last_paste_stages() else {
+        return;
+    };
+    timing.paste_prepare_ms = Some(stages.prepare_ms);
+    timing.paste_inject_ms = Some(stages.inject_ms);
+    timing.paste_wait_read_ms = Some(stages.wait_read_ms);
+    timing.paste_restore_ms = Some(stages.restore_ms);
+}
+
 #[path = "paste_delivery.rs"]
 pub(crate) mod paste_delivery;
 
@@ -170,8 +180,8 @@ fn persist_history_entry(
             timing.history_id = Some(entry.id);
             let learning_app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                if crate::vocabulary::observe_transcript(&learning_app, &entry).is_err() {
-                    log::warn!("Could not update vocabulary candidates");
+                if let Err(error) = crate::vocabulary::observe_transcript(&learning_app, &entry) {
+                    log::warn!("Could not update vocabulary candidates: {error}");
                 }
             });
         }
@@ -827,15 +837,18 @@ impl ShortcutAction for TranscribeAction {
                                                 }
                                                 debug!("Input evidence {:?} in {:?}; target insertion is unconfirmed", evidence, paste_time.elapsed());
                                                 timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
+                                                apply_paste_stages(&mut timing);
                                             }
                                             Err(e) if e.code == "rdp_input_submitted_copy_failed" => {
                                                 timing.outcome = "unicode_input_submitted_copy_failed".into();
                                                 timing.paste_ms = Some(crate::dictation_metrics::elapsed_ms(paste_time));
+                                                apply_paste_stages(&mut timing);
                                                 warn!("Unicode input submitted; optional clipboard copy failed; not retrying");
                                                 emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
                                             }
                                             Err(e) if e.code == "automatic_paste_unconfirmed" || e.code == "rdp_input_uncertain" => {
                                                 timing.outcome = "paste_unconfirmed".into();
+                                                apply_paste_stages(&mut timing);
                                                 warn!("Automatic input is unconfirmed; not retrying");
                                                 emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
                                             }
@@ -844,6 +857,7 @@ impl ShortcutAction for TranscribeAction {
                                             }
                                             Err(e) => {
                                                 timing.outcome = "paste_failed".into();
+                                                apply_paste_stages(&mut timing);
                                                 error!("Failed to paste transcription: {}", e.code);
                                                 emit_paste_error(&ah_clone, &e.code, e.clipboard_copied);
                                             }

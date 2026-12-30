@@ -12,8 +12,24 @@ pub(crate) use platform::{copy_if_unchanged, ClipboardBaseline, CopyLease};
 #[cfg(any(target_os = "windows", test))]
 #[path = "protected_paste_policy.rs"]
 mod policy;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) use policy::take_last_paste_stages;
 #[cfg(target_os = "windows")]
 pub(crate) use policy::Retention;
+
+#[cfg(not(any(target_os = "windows", test)))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PasteStages {
+    pub prepare_ms: u64,
+    pub inject_ms: u64,
+    pub wait_read_ms: u64,
+    pub restore_ms: u64,
+}
+
+#[cfg(not(any(target_os = "windows", test)))]
+pub(crate) fn take_last_paste_stages() -> Option<PasteStages> {
+    None
+}
 
 /// Borrow the clipboard, invoke `inject` once, and settle before returning.
 /// This function uses the calling worker thread, including its message pump.

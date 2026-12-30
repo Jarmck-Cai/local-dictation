@@ -65,8 +65,13 @@ pub struct View {
 }
 pub type Result<T> = std::result::Result<T, &'static str>;
 
-fn storage(_: rusqlite::Error) -> &'static str {
-    "vocabulary_storage_unavailable"
+fn storage(error: rusqlite::Error) -> &'static str {
+    super::record_sqlite_diag(&error);
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy) => "vocabulary_sqlite_busy",
+        Some(rusqlite::ErrorCode::DatabaseLocked) => "vocabulary_sqlite_locked",
+        _ => "vocabulary_storage_unavailable",
+    }
 }
 fn option(value: String) -> Option<String> {
     (!value.is_empty()).then_some(value)
@@ -176,7 +181,7 @@ pub fn update_term(
     aliases: &[String],
     context: Option<&str>,
 ) -> Result<()> {
-    let transaction = conn.transaction().map_err(storage)?;
+    let transaction = super::begin_history_write(conn).map_err(storage)?;
     if !terms(&transaction)?.iter().any(|entry| entry.id == id) {
         return Err("vocabulary_term_missing");
     }
@@ -203,7 +208,7 @@ pub fn update_term(
 }
 
 pub fn set_enabled(conn: &mut Connection, id: i64, enabled: bool) -> Result<()> {
-    let transaction = conn.transaction().map_err(storage)?;
+    let transaction = super::begin_history_write(conn).map_err(storage)?;
     if transaction
         .execute(
             "UPDATE vocabulary_terms SET enabled=?2 WHERE id=?1",
@@ -282,14 +287,14 @@ fn insert_proposals(conn: &Connection, history_id: i64, proposals: &[Proposal]) 
 }
 
 pub fn observe(conn: &mut Connection, history_id: i64, proposals: &[Proposal]) -> Result<()> {
-    let transaction = conn.transaction().map_err(storage)?;
+    let transaction = super::begin_history_write(conn).map_err(storage)?;
     require_history(&transaction, history_id)?;
     insert_proposals(&transaction, history_id, proposals)?;
     transaction.commit().map_err(storage)
 }
 
 pub fn review(conn: &mut Connection, id: i64, accept: bool) -> Result<()> {
-    let transaction = conn.transaction().map_err(storage)?;
+    let transaction = super::begin_history_write(conn).map_err(storage)?;
     let candidate: Option<(String, String, String)> = transaction.query_row("SELECT term,replacement_from,context FROM vocabulary_candidates WHERE id=?1 AND status=0", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(storage)?;
     let (term, alias, context) = candidate.ok_or("vocabulary_candidate_missing")?;
     if accept {
@@ -330,7 +335,7 @@ pub fn review(conn: &mut Connection, id: i64, accept: bool) -> Result<()> {
 }
 
 pub fn delete_term(conn: &mut Connection, id: i64) -> Result<()> {
-    let transaction = conn.transaction().map_err(storage)?;
+    let transaction = super::begin_history_write(conn).map_err(storage)?;
     transaction
         .execute("DELETE FROM vocabulary_aliases WHERE term_id=?1", [id])
         .map_err(storage)?;
@@ -348,7 +353,7 @@ pub fn submit(conn: &mut Connection, history_id: i64, corrected: &str, now: i64)
     if corrected.trim().is_empty() || corrected.chars().count() > super::core::MAX_SAMPLE_CHARS {
         return Err("vocabulary_sample_invalid");
     }
-    let transaction = conn.transaction().map_err(storage)?;
+    let transaction = super::begin_history_write(conn).map_err(storage)?;
     let entry: Option<(String, Option<String>)> = transaction
         .query_row(
             "SELECT transcription_text,post_processed_text FROM transcription_history WHERE id=?1",

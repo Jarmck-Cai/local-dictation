@@ -14,6 +14,10 @@ export interface DictationTiming {
   asr_ms: number;
   cleanup_ms: number;
   paste_ms: number | null;
+  paste_prepare_ms?: number | null;
+  paste_inject_ms?: number | null;
+  paste_wait_read_ms?: number | null;
+  paste_restore_ms?: number | null;
   total_ms: number;
   cleanup_budget_ms: number;
   mode: string;

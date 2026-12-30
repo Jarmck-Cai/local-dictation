@@ -342,7 +342,7 @@ pub fn build_cleanup_system_prompt(
     let mut prompt = SYSTEM_PROMPT.to_string();
     prompt.push_str(match strength {
         CleanupStrength::Faithful => "\n整理强度：轻量排版。忠实原话，只做低干扰整理：自然补全并修正中英文标点（问句用问号，合并流式停顿造成的多余句号或逗号，规范中英混排空格与标点）；仅删除明显无意义的嗯、呃、啊等口水音和当场明确改口的废句。严禁同义改写、改语气、扩写、总结、翻译或回答问题。",
-        CleanupStrength::Light => "\n整理强度：标准整理。删除无意义的嗯、呃等填充词、重复和明确口误改口，合理断句，保留说话方式、句式及语气。",
+        CleanupStrength::Light => "\n整理强度：标准整理。删除无意义的嗯、呃等填充词、重复和明确口误改口，合理断句，保留说话方式、句式及语气。不要反转否定或改换主语人称。允许不改变事实的顺句：不过/但是、特别/很、我们/咱们、你/您可以互换；中文数量和时间可保持原写法或改成对应阿拉伯数字，但不得改金额、日期、符号或真实数值。只输出正文，不要引号、围栏、JSON 或空回复。",
         CleanupStrength::Clear => "\n整理强度：清晰顺句。在忠实原意范围内允许局部调整语序和断句，使表达清楚；不增加内容、不扩写、不改变行动要求。",
     });
     prompt.push_str(if natural_paragraphs {
@@ -704,6 +704,10 @@ mod cleanup_tests {
         assert!(prompt.contains("问句用问号"));
         let light = build_cleanup_system_prompt(CleanupStrength::Light, true, &[]);
         assert!(light.contains("标准整理"));
+        assert!(light.contains("不要反转否定或改换主语人称"));
+        assert!(light.contains("不过/但是"));
+        assert!(light.contains("我们/咱们"));
+        assert!(!light.contains("严禁同义改写"));
         let clear = build_cleanup_system_prompt(CleanupStrength::Clear, false, &[]);
         assert!(clear.contains("清晰顺句"));
         assert!(clear.contains("不额外增加段落"));

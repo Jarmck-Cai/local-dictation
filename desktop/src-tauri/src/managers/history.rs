@@ -122,6 +122,7 @@ impl HistoryManager {
         info!("Initializing database at {:?}", self.db_path);
 
         let mut conn = Connection::open(&self.db_path)?;
+        crate::vocabulary::configure_history_connection(&conn)?;
 
         // Handle migration from tauri-plugin-sql to rusqlite_migration
         // tauri-plugin-sql used _sqlx_migrations table, rusqlite_migration uses user_version pragma
@@ -216,7 +217,7 @@ impl HistoryManager {
 
     fn get_connection(&self) -> Result<Connection> {
         let connection = Connection::open(&self.db_path)?;
-        connection.busy_timeout(std::time::Duration::from_secs(2))?;
+        crate::vocabulary::configure_history_connection(&connection)?;
         Ok(connection)
     }
 
@@ -400,7 +401,7 @@ impl HistoryManager {
         }
 
         let mut conn = self.get_connection()?;
-        let transaction = conn.transaction()?;
+        let transaction = crate::vocabulary::begin_history_write(&mut conn)?;
         let mut deleted_count = 0;
 
         for (id, _) in entries {

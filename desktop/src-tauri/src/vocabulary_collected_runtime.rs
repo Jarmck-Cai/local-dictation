@@ -50,8 +50,8 @@ pub fn schedule_collected_terms_refresh(app: &AppHandle) {
             }
             Ok(())
         })();
-        if result.is_err() {
-            log::warn!("Could not reconcile collected terms");
+        if let Err(error) = result {
+            log::warn!("Could not reconcile collected terms: {error}");
         }
         let Ok(mut worker) = WORKER.lock() else {
             break;
