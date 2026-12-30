@@ -84,8 +84,7 @@ fn async_high() -> u16 {
 }
 fn ordinary_down() -> Option<i32> {
     (0x08..=0xfe).find(|&vk| {
-        !(i32::from(policy::FIRST_HIGH)..=i32::from(policy::LAST_HIGH)).contains(&vk)
-            && unsafe { GetAsyncKeyState(vk) } < 0
+        policy::is_watched_ordinary_vk(vk as u16) && unsafe { GetAsyncKeyState(vk) } < 0
     })
 }
 

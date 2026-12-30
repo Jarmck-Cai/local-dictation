@@ -49,6 +49,33 @@ pub(crate) fn sampled_hold(ordinary: Option<i32>, bound_high: u16) -> Option<Key
         .or((bound_high != 0).then_some(KeyboardBlock::BoundFunctionKeys(bound_high)))
 }
 
+/// Ordinary VKs that can still change a paste chord or belong to a real
+/// keyboard. Reserved, unnamed, IME-synthetic and mouse codes stay out so a
+/// stuck `VK_NONAME` cannot report `keys_held`. F13–F24 are handled separately.
+pub(crate) fn is_watched_ordinary_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x08 | 0x09 | 0x0C | 0x0D // Backspace, Tab, Clear, Enter
+            | 0x10 | 0x11 | 0x12 // Shift, Ctrl, Alt
+            | 0x13 | 0x14 // Pause, CapsLock
+            | 0x15 | 0x19 | 0x1C | 0x1D // physical JP/KR IME keys
+            | 0x1B | 0x20 // Esc, Space
+            | 0x21..=0x28 // navigation
+            | 0x2C | 0x2D | 0x2E // PrintScreen, Insert, Delete
+            | 0x30..=0x39 // 0-9
+            | 0x41..=0x5A // A-Z
+            | 0x5B | 0x5C | 0x5D // Win, Apps
+            | 0x60..=0x6F // numpad
+            | 0x70..=0x7B // F1-F12
+            | 0x90 | 0x91 // NumLock, ScrollLock
+            | 0xA0..=0xA5 // left/right modifiers
+            | 0xA6..=0xB7 // browser, media, launch
+            | 0xBA..=0xC0 // OEM punctuation
+            | 0xDB..=0xDF
+            | 0xE2
+    )
+}
+
 impl fmt::Display for KeyboardBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -209,5 +236,160 @@ impl State {
             // An unbound F13–F24 async bit alone does not modify the paste chord.
             Decision::Ready
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_watched_down(pressed: &[u16]) -> Option<i32> {
+        pressed
+            .iter()
+            .copied()
+            .find(|&vk| is_watched_ordinary_vk(vk))
+            .map(i32::from)
+    }
+
+    fn blocks_paste(pressed: &[u16], high: u16, bound: u16) -> bool {
+        let ordinary = first_watched_down(pressed);
+        sampled_hold(ordinary, high & bound).is_some()
+            || State::new().query(ordinary.is_some(), high, bound) == Decision::Held
+    }
+
+    #[test]
+    fn reserved_unnamed_and_ime_synthetic_keys_are_not_watched() {
+        let ignored = (0x00..=0x07)
+            .chain(0x0E..=0x0F)
+            .chain(0x3A..=0x40)
+            .chain(0x88..=0x8F)
+            .chain(0x92..=0x9F)
+            .chain(0xB8..=0xB9)
+            .chain(0xC1..=0xDA)
+            .chain(0xE0..=0xE1)
+            .chain(0xE3..=0xE4)
+            .chain(std::iter::once(0xE5))
+            .chain(0xE6..=0xE7)
+            .chain(std::iter::once(0xE8))
+            .chain(0xE9..=0xF5)
+            .chain(0xF6..=0xFF);
+        for vk in ignored {
+            assert!(
+                !is_watched_ordinary_vk(vk),
+                "reserved or synthetic vk=0x{vk:02X} must stay off the ordinary whitelist"
+            );
+        }
+    }
+
+    #[test]
+    fn noname_and_other_reserved_holds_do_not_report_keys_held() {
+        for pressed in [
+            &[0xFC][..],
+            &[0xE5][..],
+            &[0xE7][..],
+            &[0xE8][..],
+            &[0xFF][..],
+            &[0x01, 0x02, 0xFC][..],
+            &[0x0E, 0x3A, 0x88, 0x92, 0xB8, 0xC1, 0xE0, 0xF6, 0xFE][..],
+        ] {
+            assert_eq!(first_watched_down(pressed), None);
+            assert!(!blocks_paste(pressed, 0, 0));
+        }
+        assert_eq!(sampled_hold(first_watched_down(&[0xFC]), 0), None);
+        assert_eq!(
+            State::new().query(first_watched_down(&[0xFC]).is_some(), 0, 0),
+            Decision::Ready
+        );
+    }
+
+    #[test]
+    fn modifiers_still_block_paste() {
+        for vk in [
+            0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+        ] {
+            assert!(is_watched_ordinary_vk(vk), "modifier vk=0x{vk:02X}");
+            assert_eq!(first_watched_down(&[vk]), Some(i32::from(vk)));
+            assert!(blocks_paste(&[vk], 0, 0));
+            assert_eq!(
+                sampled_hold(Some(i32::from(vk)), 0),
+                Some(KeyboardBlock::AsyncKey(i32::from(vk)))
+            );
+            assert_eq!(
+                PrepareError::Held(KeyboardBlock::AsyncKey(i32::from(vk))).code(),
+                "keys_held"
+            );
+        }
+    }
+
+    #[test]
+    fn physical_typing_navigation_and_oem_keys_still_block_paste() {
+        let watched = [
+            0x08, 0x09, 0x0D, 0x1B, 0x20, 0x21, 0x28, 0x2D, 0x2E, 0x30, 0x39, 0x41, 0x5A, 0x60,
+            0x6F, 0x70, 0x7B, 0xBA, 0xC0, 0xDB, 0xDF, 0xE2,
+        ];
+        for vk in watched {
+            assert!(is_watched_ordinary_vk(vk), "physical vk=0x{vk:02X}");
+            assert!(
+                blocks_paste(&[vk], 0, 0),
+                "physical vk=0x{vk:02X} must wait"
+            );
+        }
+        for vk in 0x21..=0x28 {
+            assert!(is_watched_ordinary_vk(vk));
+        }
+        for vk in 0xBA..=0xC0 {
+            assert!(is_watched_ordinary_vk(vk));
+        }
+        for vk in 0xDB..=0xDF {
+            assert!(is_watched_ordinary_vk(vk));
+        }
+    }
+
+    #[test]
+    fn bindable_lock_and_printscreen_keys_still_block_when_held() {
+        for vk in [0x14, 0x2C, 0x90, 0x91] {
+            assert!(is_watched_ordinary_vk(vk), "bindable vk=0x{vk:02X}");
+            assert!(blocks_paste(&[vk], 0, 0));
+        }
+    }
+
+    #[test]
+    fn unbound_f13_to_f24_are_not_ordinary_keys_and_do_not_block() {
+        for vk in FIRST_HIGH..=LAST_HIGH {
+            assert!(
+                !is_watched_ordinary_vk(vk),
+                "F{} stays off ordinary scan",
+                vk - 0x70 + 1
+            );
+            assert_eq!(first_watched_down(&[vk]), None);
+        }
+        let state = State::new();
+        for key in 0..12 {
+            assert_eq!(state.query(false, 1 << key, 0), Decision::Ready);
+            assert_eq!(sampled_hold(None, 0), None);
+        }
+        assert!(!blocks_paste(&[], 1 << 9, 0));
+    }
+
+    #[test]
+    fn bound_f13_to_f24_still_block_even_though_ordinary_scan_skips_them() {
+        for (offset, vk) in (FIRST_HIGH..=LAST_HIGH).enumerate() {
+            let bit = 1 << offset;
+            assert!(!is_watched_ordinary_vk(vk));
+            assert_eq!(
+                sampled_hold(None, bit),
+                Some(KeyboardBlock::BoundFunctionKeys(bit))
+            );
+            assert_eq!(State::new().query(false, bit, bit), Decision::Held);
+            assert!(blocks_paste(&[], bit, bit));
+            assert_eq!(
+                PrepareError::Held(KeyboardBlock::BoundFunctionKeys(bit)).code(),
+                "keys_held"
+            );
+        }
+        assert_eq!(
+            configured_mask(["alt_left+F22", "ctrl+f13", "F24"]),
+            (1 << 9) | 1 | (1 << 11)
+        );
     }
 }

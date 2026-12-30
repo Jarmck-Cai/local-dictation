@@ -359,8 +359,9 @@ pub(crate) fn wait_before_automatic(
     }
 }
 
-/// An on-demand aggregate query only. It excludes mouse VKs and never records
-/// which key was held. It covers custom keys and left/right modifiers equally.
+/// An on-demand aggregate query only. It watches modifiers, bindable physical
+/// keys and F13–F24, ignores mouse/reserved/unnamed VKs, and never records
+/// which key was held.
 #[cfg(target_os = "windows")]
 pub(crate) fn any_keyboard_key_down() -> Result<bool, &'static str> {
     #[link(name = "user32")]
@@ -373,7 +374,12 @@ pub(crate) fn any_keyboard_key_down() -> Result<bool, &'static str> {
     if unsafe { GetForegroundWindow() }.is_null() {
         return Err("keyboard_unavailable");
     }
-    Ok((0x08..=0xfe).any(|key| unsafe { GetAsyncKeyState(key) } < 0))
+    Ok((0x08..=0xfe).any(|key| {
+        let vk = key as u16;
+        (keyboard_state_policy::is_watched_ordinary_vk(vk)
+            || keyboard_state_policy::high_index(vk).is_some())
+            && unsafe { GetAsyncKeyState(key) } < 0
+    }))
 }
 
 #[cfg(not(target_os = "windows"))]
