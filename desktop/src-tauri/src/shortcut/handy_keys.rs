@@ -445,6 +445,10 @@ pub fn init_shortcuts(app: &AppHandle) -> Result<(), String> {
             .cloned()
             .unwrap_or(default_binding);
 
+        if binding.current_binding.trim().is_empty() {
+            continue;
+        }
+
         if let Err(e) = crate::manual_paste::ensure_binding_available(app, &binding)
             .and_then(|_| state.register(&binding))
         {

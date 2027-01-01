@@ -191,6 +191,10 @@
           "paste_latest_result": {
             "name": "Paste latest result",
             "description": "Ctrl+Shift+F9 by default. Focus the input, press and release to paste the latest final text. Restores supported clipboard content; unsupported content may be replaced. No recognition, cleanup or sending."
+          },
+          "quick_note": {
+            "name": "Quick Note",
+            "description": "Unbound by default. Hold to record, then release to save the original audio and process it in the background. Clear the shortcut to disable the global hotkey."
           }
         },
         "errors": {

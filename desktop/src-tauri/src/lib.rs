@@ -26,6 +26,7 @@ mod overlay;
 mod paste_tx;
 pub mod portable;
 mod protected_paste;
+mod quick_note;
 #[cfg(any(target_os = "windows", test))]
 mod rdp_input;
 mod recording_gate;
@@ -712,6 +713,16 @@ pub fn run(cli_args: CliArgs) {
             meetings::commands::meeting_transcript,
             meetings::commands::meeting_delete,
             meetings::commands::meeting_export,
+            quick_note::quick_note_get_directory_info,
+            quick_note::quick_note_set_directory,
+            quick_note::quick_note_list_entries,
+            quick_note::quick_note_get_entry_detail,
+            quick_note::quick_note_retry_entry,
+            quick_note::quick_note_delete_entry,
+            quick_note::quick_note_open_entry_folder,
+            quick_note::quick_note_open_root_folder,
+            quick_note::quick_note_start_recording,
+            quick_note::quick_note_stop_recording,
             dictation_cleanup::get_dictation_config,
             dictation_cleanup::save_dictation_config,
             dictation_cleanup::get_dictation_cloud_status,
@@ -1158,6 +1169,7 @@ pub fn run(cli_args: CliArgs) {
             WEBVIEW_LOG_STREAMING.store(settings.debug_mode, Ordering::Relaxed);
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
+            quick_note::initialize(&app_handle);
 
             initialize_core_logic(&app_handle);
             if meetings::commands::initialize(&app_handle).is_err() {

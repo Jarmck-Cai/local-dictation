@@ -1316,6 +1316,68 @@ fn process_dictate_response(
     }
 }
 
+pub(crate) async fn quick_note_dictate_raw(
+    app: &AppHandle,
+    samples: &[f32],
+) -> Result<String, &'static str> {
+    let cleanup = crate::dictation_cleanup::capture_session(app);
+    let session = capture_session(app, &cleanup);
+    let active = session.active.as_ref().ok_or("gateway_not_active")?;
+    let chunks = crate::quick_note::pipeline::split_samples_for_gateway(samples);
+    let mut parts = Vec::new();
+    for chunk in chunks {
+        let timeout =
+            Duration::from_millis(crate::quick_note::pipeline::dictate_timeout_ms(chunk.len()));
+        let wire = dictate_batch(app, active, chunk, timeout).await?;
+        parts.push(wire.raw_text);
+    }
+    Ok(crate::quick_note::pipeline::join_transcripts(&parts))
+}
+
+pub(crate) async fn quick_note_cleanup(
+    app: &AppHandle,
+    request: &crate::quick_note::NoteCleanupRequest,
+) -> Result<crate::quick_note::NoteCleanupResponse, String> {
+    if request.raw_text.len() > 128 * 1024 {
+        return Err("note_cleanup_text_too_large".into());
+    }
+    let gateway = capture_text_cleanup(app).map_err(str::to_string)?;
+    let client = GATEWAY_HTTP.as_ref().map_err(|reason| reason.to_string())?;
+    let response = client
+        .post(format!("{}/v1/notes/cleanup", gateway.url))
+        .header(
+            reqwest::header::AUTHORIZATION,
+            bearer_header(&gateway.token).map_err(str::to_string)?,
+        )
+        .json(request)
+        .timeout(Duration::from_millis(
+            crate::quick_note::pipeline::cleanup_timeout_ms(),
+        ))
+        .send()
+        .await
+        .map_err(|error| {
+            if error.is_timeout() {
+                "note_cleanup_timeout".to_string()
+            } else {
+                "note_cleanup_unreachable".to_string()
+            }
+        })?;
+    if !response.status().is_success() {
+        return Err(match response.status().as_u16() {
+            401 | 403 => "gateway_unauthorized".into(),
+            404 => "note_cleanup_unavailable".into(),
+            413 => "note_cleanup_text_too_large".into(),
+            429 => "note_cleanup_rate_limited".into(),
+            500..=599 => "note_cleanup_upstream_error".into(),
+            _ => "note_cleanup_http_error".into(),
+        });
+    }
+    response
+        .json::<crate::quick_note::NoteCleanupResponse>()
+        .await
+        .map_err(|_| "note_cleanup_invalid_response".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

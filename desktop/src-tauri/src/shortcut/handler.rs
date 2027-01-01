@@ -54,6 +54,14 @@ pub fn handle_shortcut_event(
         }
         return;
     }
+    if binding_id == "quick_note" {
+        if let Some(runtime) = app.try_state::<crate::quick_note::QuickNoteRuntime>() {
+            runtime.handle_shortcut(is_pressed);
+        } else {
+            warn!("QuickNoteRuntime is not initialized");
+        }
+        return;
+    }
     let settings = get_settings(app);
 
     // Transcribe bindings are handled by the coordinator.
