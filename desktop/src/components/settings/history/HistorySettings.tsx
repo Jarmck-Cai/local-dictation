@@ -5,10 +5,19 @@ import {
   useRef,
   useState,
 } from "react";
-import { Check, ChevronDown, Copy, Search, Trash2 } from "lucide-react";
+import { save } from "@tauri-apps/plugin-dialog";
+import {
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  RefreshCw,
+  Search,
+  Trash2,
+} from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
-import type { HistoryEntry } from "@/bindings";
+import { commands, type HistoryEntry } from "@/bindings";
 import { formatDateTime } from "@/utils/dateFormat";
 import { useDictationData } from "@/hooks/DictationData";
 import { useHistorySearch } from "@/hooks/useHistorySearch";
@@ -30,6 +39,32 @@ import { UsageOverview } from "../UsageOverview";
 import "./historyWorkspace.css";
 
 const HISTORY_BATCH = 15;
+
+const RETRY_ERROR_CODES = [
+  "audio_expired",
+  "empty_audio",
+  "empty_transcription",
+  "gateway_unavailable",
+  "gateway_not_active",
+  "gateway_timeout",
+  "gateway_unreachable",
+  "gateway_unauthorized",
+  "gateway_audio_too_large",
+  "gateway_upstream_error",
+  "gateway_http_error",
+  "gateway_invalid_response",
+  "gateway_response_too_large",
+  "invalid_audio_name",
+] as const;
+
+const defaultExportFileName = (entry: HistoryEntry) => {
+  const date = new Date(entry.timestamp * 1000);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `qingshu-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.wav`;
+};
+
+const withWavExtension = (path: string) =>
+  path.toLowerCase().endsWith(".wav") ? path : `${path}.wav`;
 
 export const HistorySettings = ({
   active,
@@ -364,10 +399,14 @@ const HistoryEntryCard = ({
   const { t, i18n } = useTranslation();
   const [copied, setCopied] = useState<"final" | "raw" | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout>>();
   const finalText = historyFinalText(entry);
   const hasDifferentRaw = entry.transcription_text !== finalText;
   const displayText = finalText || t("settings.history.transcriptionFailed");
+  const audioAvailable = entry.audio_exists;
+  const audioBusy = exporting || retrying;
   const detailsId = `history-details-${entry.id}`;
   const date = new Date(entry.timestamp * 1000);
   const time = (
@@ -405,6 +444,75 @@ const HistoryEntryCard = ({
       toast.error(t("settings.history.deleteError"));
     } finally {
       setDeleting(false);
+    }
+  };
+  const retryErrorMessage = (code: string) => {
+    if ((RETRY_ERROR_CODES as readonly string[]).includes(code)) {
+      return t(`dictation.history.retryErrors.${code}`);
+    }
+    return t("dictation.history.retryErrors.generic");
+  };
+  const exportAudio = async () => {
+    if (!audioAvailable) {
+      toast.error(t("dictation.history.audioExpired"));
+      return;
+    }
+    setExporting(true);
+    try {
+      const destination = await save({
+        title: t("dictation.history.exportSaveTitle"),
+        defaultPath: defaultExportFileName(entry),
+        filters: [
+          {
+            name: t("dictation.history.wavFile"),
+            extensions: ["wav"],
+          },
+        ],
+      });
+      if (!destination) return;
+      const result = await commands.exportHistoryEntryAudio(
+        entry.id,
+        withWavExtension(destination),
+      );
+      if (result.status !== "ok") {
+        toast.error(
+          result.error === "audio_expired"
+            ? t("dictation.history.audioExpired")
+            : t("dictation.history.exportFailed"),
+        );
+        return;
+      }
+      toast.success(t("dictation.history.exportSuccess"));
+    } catch {
+      toast.error(t("dictation.history.exportFailed"));
+    } finally {
+      setExporting(false);
+    }
+  };
+  const retryRecognition = async () => {
+    if (!audioAvailable) {
+      toast.error(t("dictation.history.retryErrors.audio_expired"));
+      return;
+    }
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      const result = await commands.retryHistoryEntryTranscription(entry.id);
+      if (result.status !== "ok") {
+        toast.error(retryErrorMessage(result.error));
+        return;
+      }
+      toast.success(
+        t(
+          result.data.engine === "local"
+            ? "dictation.history.retryLocalSuccess"
+            : "dictation.history.retryCloudSuccess",
+        ),
+      );
+    } catch {
+      toast.error(t("dictation.history.retryFailedKeepOriginal"));
+    } finally {
+      setRetrying(false);
     }
   };
 
@@ -512,6 +620,51 @@ const HistoryEntryCard = ({
             onReviewRefresh={onReviewRefresh}
           />
         )}
+        {!audioAvailable && (
+          <p className="text-xs text-text/55" role="status">
+            {t("dictation.history.audioExpired")}
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void exportAudio()}
+            disabled={deleting || audioBusy || !audioAvailable}
+            title={
+              audioAvailable
+                ? t("dictation.history.exportAudio")
+                : t("dictation.history.audioExpired")
+            }
+            className="flex items-center gap-1.5"
+          >
+            <Download size={13} aria-hidden="true" />
+            {t(
+              exporting
+                ? "dictation.history.exporting"
+                : "dictation.history.exportAudio",
+            )}
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void retryRecognition()}
+            disabled={deleting || audioBusy || !audioAvailable}
+            title={
+              audioAvailable
+                ? t("dictation.history.retry")
+                : t("dictation.history.audioExpired")
+            }
+            className="flex items-center gap-1.5"
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+            {t(
+              retrying
+                ? "dictation.history.retrying"
+                : "dictation.history.retry",
+            )}
+          </Button>
+        </div>
         <div className="flex items-center justify-between gap-4 border-t border-mid-gray/15 pt-3">
           <p className="text-xs text-text/45">
             {t("dictation.history.inputAttempt")}
@@ -520,7 +673,7 @@ const HistoryEntryCard = ({
             variant="danger-ghost"
             size="sm"
             onClick={remove}
-            disabled={deleting}
+            disabled={deleting || audioBusy}
             className="flex items-center gap-1.5 shrink-0"
           >
             <Trash2 size={13} aria-hidden="true" />

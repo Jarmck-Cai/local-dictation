@@ -1,10 +1,25 @@
 use crate::actions::process_transcription_output;
 use crate::managers::{
-    history::{HistoryManager, HistorySearchPage, PaginatedHistory},
+    history::{HistoryEntry, HistoryManager, HistorySearchPage, PaginatedHistory},
+    history_audio::{
+        history_retry_route, retry_should_overwrite, HistoryRetryRoute, AUDIO_EXPIRED,
+        EMPTY_TRANSCRIPTION, GATEWAY_UNAVAILABLE,
+    },
     transcription::TranscriptionManager,
 };
+use crate::settings::get_settings;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+
+#[derive(Clone, Debug, Serialize, Deserialize, Type)]
+pub struct HistoryRetryResult {
+    pub entry: HistoryEntry,
+    /// `"cloud"` after a successful `/v1/dictate` batch retry, `"local"` in local-only mode.
+    pub engine: String,
+}
 
 #[tauri::command]
 #[specta::specta]
@@ -63,6 +78,24 @@ pub async fn get_audio_file_path(
 
 #[tauri::command]
 #[specta::specta]
+pub async fn export_history_entry_audio(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    destination: String,
+) -> Result<(), String> {
+    let entry = history_manager
+        .get_entry_by_id(id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("History entry {} not found", id))?;
+
+    history_manager
+        .export_entry_wav(&entry.file_name, PathBuf::from(destination).as_path())
+        .map_err(|code| code.to_string())
+}
+
+#[tauri::command]
+#[specta::specta]
 pub async fn delete_history_entry(
     _app: AppHandle,
     history_manager: State<'_, Arc<HistoryManager>>,
@@ -74,6 +107,46 @@ pub async fn delete_history_entry(
         .map_err(|e| e.to_string())
 }
 
+async fn load_history_wav_samples(
+    history_manager: &HistoryManager,
+    file_name: &str,
+) -> Result<Vec<f32>, String> {
+    let audio_path = history_manager
+        .resolve_entry_wav(file_name)
+        .map_err(|code| code.to_string())?;
+    let samples = crate::audio_toolkit::read_wav_samples(&audio_path)
+        .map_err(|_| AUDIO_EXPIRED.to_string())?;
+    if samples.is_empty() {
+        return Err("empty_audio".to_string());
+    }
+    Ok(samples)
+}
+
+fn persist_retry_result(
+    history_manager: &HistoryManager,
+    id: i64,
+    transcription_text: String,
+    post_processed_text: Option<String>,
+    post_process_prompt: Option<String>,
+    engine: &str,
+) -> Result<HistoryRetryResult, String> {
+    if !retry_should_overwrite(&transcription_text) {
+        return Err(EMPTY_TRANSCRIPTION.to_string());
+    }
+    let entry = history_manager
+        .update_transcription(
+            id,
+            transcription_text,
+            post_processed_text,
+            post_process_prompt,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(HistoryRetryResult {
+        entry,
+        engine: engine.to_string(),
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn retry_history_entry_transcription(
@@ -81,44 +154,83 @@ pub async fn retry_history_entry_transcription(
     history_manager: State<'_, Arc<HistoryManager>>,
     transcription_manager: State<'_, Arc<TranscriptionManager>>,
     id: i64,
-) -> Result<(), String> {
+) -> Result<HistoryRetryResult, String> {
     let entry = history_manager
         .get_entry_by_id(id)
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("History entry {} not found", id))?;
 
-    let audio_path = history_manager.get_audio_file_path(&entry.file_name);
-    let samples = crate::audio_toolkit::read_wav_samples(&audio_path)
-        .map_err(|e| format!("Failed to load audio: {}", e))?;
+    let samples = load_history_wav_samples(&history_manager, &entry.file_name).await?;
+    let settings = get_settings(&app);
+    let cleanup_session = crate::dictation_cleanup::capture_session(&app);
+    let mut gateway_session = crate::cloud_gateway::capture_session(&app, &cleanup_session);
+    let route = history_retry_route(settings.recognition_mode, gateway_session.is_active());
 
-    if samples.is_empty() {
-        return Err("Recording has no audio samples".to_string());
+    match route {
+        HistoryRetryRoute::CloudUnavailable => {
+            log::warn!(
+                "History retry {} refused: cloud-first mode but gateway is not configured",
+                id
+            );
+            Err(GATEWAY_UNAVAILABLE.to_string())
+        }
+        HistoryRetryRoute::CloudBatch => {
+            // Never start the live WebSocket: retry must re-upload the complete WAV
+            // through the batch `/v1/dictate` path, including language, strength,
+            // natural paragraphs, hint terms, and cleanup guardrails.
+            match crate::cloud_gateway::dictate_with_session(
+                &app,
+                &mut gateway_session,
+                &samples,
+                &cleanup_session,
+            )
+            .await
+            {
+                Ok(processed) => persist_retry_result(
+                    &history_manager,
+                    id,
+                    processed.raw_text,
+                    processed.post_processed_text,
+                    processed.post_process_prompt,
+                    "cloud",
+                ),
+                Err(reason) => {
+                    log::warn!(
+                        "History retry {} cloud batch failed ({reason}); original record kept",
+                        id
+                    );
+                    Err(reason.to_string())
+                }
+            }
+        }
+        HistoryRetryRoute::LocalOnly => {
+            transcription_manager.initiate_model_load();
+
+            let tm = Arc::clone(&transcription_manager);
+            let transcription =
+                tauri::async_runtime::spawn_blocking(move || tm.transcribe(samples))
+                    .await
+                    .map_err(|e| format!("Transcription task panicked: {}", e))?
+                    .map_err(|e| e.to_string())?;
+
+            if !retry_should_overwrite(&transcription) {
+                return Err(EMPTY_TRANSCRIPTION.to_string());
+            }
+
+            let processed =
+                process_transcription_output(&app, &transcription, entry.post_process_requested)
+                    .await;
+            persist_retry_result(
+                &history_manager,
+                id,
+                transcription,
+                processed.post_processed_text,
+                processed.post_process_prompt,
+                "local",
+            )
+        }
     }
-
-    transcription_manager.initiate_model_load();
-
-    let tm = Arc::clone(&transcription_manager);
-    let transcription = tauri::async_runtime::spawn_blocking(move || tm.transcribe(samples))
-        .await
-        .map_err(|e| format!("Transcription task panicked: {}", e))?
-        .map_err(|e| e.to_string())?;
-
-    if transcription.is_empty() {
-        return Err("Recording contains no speech".to_string());
-    }
-
-    let processed =
-        process_transcription_output(&app, &transcription, entry.post_process_requested).await;
-    history_manager
-        .update_transcription(
-            id,
-            transcription,
-            processed.post_processed_text,
-            processed.post_process_prompt,
-        )
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

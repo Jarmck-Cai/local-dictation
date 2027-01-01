@@ -14,6 +14,7 @@ const entry = (id: number, text = String(id)): HistoryEntry => ({
   title: "",
   post_process_prompt: null,
   post_process_requested: false,
+  audio_exists: false,
 });
 const source = Array.from({ length: 405 }, (_, i) => entry(500 - i));
 const pageAt = (cursor: number | null, limit: number): PaginatedHistory => {
