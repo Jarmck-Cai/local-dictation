@@ -6,6 +6,7 @@ import {
   NotebookPen,
   PanelLeft,
   Settings2,
+  StickyNote,
   UsersRound,
 } from "lucide-react";
 import { GeneralSettings } from "./settings/general/GeneralSettings";
@@ -16,6 +17,7 @@ import { VocabularyLearning } from "./settings/VocabularyLearning";
 import { UsageSettings } from "./settings/UsageOverview";
 import { QingshuLogo } from "./brand/QingshuLogo";
 import { Meetings } from "./meetings/Meetings";
+import { QuickNotes } from "./quick-notes/QuickNotes";
 
 const VocabularySettings = () => {
   const { t } = useTranslation();
@@ -42,6 +44,11 @@ export const SECTIONS_CONFIG = {
     labelKey: "meetings.nav",
     icon: UsersRound,
     component: Meetings,
+  },
+  quickNotes: {
+    labelKey: "quickNotes.nav",
+    icon: StickyNote,
+    component: QuickNotes,
   },
   vocabulary: {
     labelKey: "dictation.nav.vocabulary",
@@ -109,7 +116,9 @@ export const Sidebar = ({
         </button>
       </div>
       <nav aria-label={t("dictation.navigation")} className="space-y-1.5">
-        {(["history", "meetings", "vocabulary", "usage"] as const).map(item)}
+        {(
+          ["history", "meetings", "quickNotes", "vocabulary", "usage"] as const
+        ).map(item)}
       </nav>
       <nav aria-label={t("dictation.nav.general")} className="mt-auto pt-8">
         {item("general")}

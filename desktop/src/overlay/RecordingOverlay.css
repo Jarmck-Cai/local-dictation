@@ -219,6 +219,13 @@
 .scard.compact.cworking {
   width: var(--ov-work-w);
 }
+.scard.compact.quick-note,
+.scard.compact.quick-note.cworking {
+  width: 304px;
+}
+.scard.compact.quick-note .swork-label {
+  max-width: 240px;
+}
 
 .scard.error {
   width: 392px;

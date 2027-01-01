@@ -21,6 +21,7 @@ import type { ModelStateEvent, RecordingErrorEvent } from "./lib/types/events";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 import { DictationDataProvider } from "./hooks/DictationData";
 import { DictationStatus } from "./components/settings/DictationStatus";
+import { QuickNotes } from "./components/quick-notes/QuickNotes";
 import { pasteErrorCode } from "./lib/dictationState";
 
 function App() {
@@ -214,13 +215,15 @@ function App() {
         <main
           className={`flex-1 min-w-0 flex flex-col overflow-hidden${statusAtTop ? " qs-home-active" : ""}`}
         >
-          {!statusAtTop && currentSection !== "meetings" && (
-            <header key="title" className="qs-page-header shrink-0">
-              <h1 className="qs-page font-semibold text-2xl">
-                {t(SECTIONS_CONFIG[currentSection].labelKey)}
-              </h1>
-            </header>
-          )}
+          {!statusAtTop &&
+            currentSection !== "meetings" &&
+            currentSection !== "quickNotes" && (
+              <header key="title" className="qs-page-header shrink-0">
+                <h1 className="qs-page font-semibold text-2xl">
+                  {t(SECTIONS_CONFIG[currentSection].labelKey)}
+                </h1>
+              </header>
+            )}
           {statusAtTop && status}
           <div
             key="content"
@@ -266,7 +269,11 @@ function App() {
                         : undefined
                   }
                 >
-                  {Section ? (
+                  {id === "quickNotes" ? (
+                    <QuickNotes
+                      onOpenSettings={() => setCurrentSection("general")}
+                    />
+                  ) : Section ? (
                     <Section />
                   ) : (
                     <SECTIONS_CONFIG.history.component

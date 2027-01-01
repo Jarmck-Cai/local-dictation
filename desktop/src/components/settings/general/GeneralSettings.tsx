@@ -43,6 +43,7 @@ export const GeneralSettings = () => {
         <ShortcutInput shortcutId="copy_latest_result" grouped />
         <ManualPasteShortcut />
         <ShortcutInput shortcutId="toggle_cloud" grouped />
+        <ShortcutInput shortcutId="quick_note" grouped />
       </SettingsGroup>
       <SettingsGroup title={t("dictation.preferencesTitle")}>
         <MuteWhileRecording grouped />

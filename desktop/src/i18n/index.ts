@@ -1,5 +1,6 @@
 import i18n from "i18next";
 import { meetingMessages } from "./meeting-translations";
+import { quickNoteMessages } from "./quick-note-translations";
 import { historyWorkspaceMessages } from "./features/historyWorkspace";
 import { collectedTermsMessages } from "./features/collectedTerms";
 import { initReactI18next } from "react-i18next";
@@ -27,6 +28,8 @@ for (const [path, module] of Object.entries(localeModules)) {
       translation: {
         ...module.default,
         meetings: meetingMessages[langCode as keyof typeof meetingMessages],
+        quickNotes:
+          quickNoteMessages[langCode as keyof typeof quickNoteMessages],
         dictation: {
           ...(module.default.dictation as Record<string, unknown>),
           collectedTerms:
