@@ -133,8 +133,15 @@ fn reconcile_cancel_shortcut(app: &AppHandle) {
     }
 }
 
+fn binding_is_unbound(binding: &ShortcutBinding) -> bool {
+    binding.current_binding.trim().is_empty()
+}
+
 /// Register a shortcut using the appropriate implementation
 pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    if binding_is_unbound(&binding) {
+        return Ok(());
+    }
     let settings = get_settings(app);
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::register_shortcut(app, binding),
@@ -144,6 +151,9 @@ pub fn register_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<()
 
 /// Unregister a shortcut using the appropriate implementation
 pub fn unregister_shortcut(app: &AppHandle, binding: ShortcutBinding) -> Result<(), String> {
+    if binding_is_unbound(&binding) {
+        return Ok(());
+    }
     let settings = get_settings(app);
     match settings.keyboard_implementation {
         KeyboardImplementation::Tauri => tauri_impl::unregister_shortcut(app, binding),
@@ -169,8 +179,9 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
-    // Reject empty bindings — every shortcut should have a value
-    if binding.trim().is_empty() {
+    // Quick Note is unbound by default; clearing it disables the global hotkey.
+    // Every other shortcut still requires a value.
+    if binding.trim().is_empty() && id != "quick_note" {
         return Err("Binding cannot be empty".to_string());
     }
 
@@ -204,7 +215,9 @@ pub fn change_binding(
     };
 
     // Validate before touching any existing registration, including cancel.
-    validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)?;
+    if !binding.trim().is_empty() {
+        validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)?;
+    }
     let mut updated_binding = binding_to_modify.clone();
     updated_binding.current_binding = binding;
     let mut prospective = settings.clone();
@@ -358,6 +371,9 @@ pub fn resume_all_shortcuts(app: &AppHandle) {
             continue;
         }
         if id == "transcribe_with_post_process" && !settings.post_process_enabled {
+            continue;
+        }
+        if binding.current_binding.trim().is_empty() {
             continue;
         }
         if let Err(e) = register_shortcut(app, binding.clone()) {
@@ -559,6 +575,10 @@ fn register_all_shortcuts_for_implementation(
             .cloned()
             .unwrap_or_else(|| default_binding.clone());
 
+        if binding.current_binding.trim().is_empty() {
+            continue;
+        }
+
         // Validate the shortcut for the target implementation
         if let Err(e) =
             validate_shortcut_for_implementation(&binding.current_binding, implementation)
@@ -574,6 +594,10 @@ fn register_all_shortcuts_for_implementation(
                 .bindings
                 .insert(id.clone(), binding.clone());
             reset_bindings.push(id.clone());
+        }
+
+        if binding.current_binding.trim().is_empty() {
+            continue;
         }
 
         // Register with the appropriate implementation

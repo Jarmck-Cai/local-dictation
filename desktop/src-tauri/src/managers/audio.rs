@@ -907,6 +907,22 @@ impl AudioRecordingManager {
     }
 
     pub fn stop_recording(&self, binding_id: &str, cancel_generation: u64) -> Option<Vec<f32>> {
+        self.stop_recording_inner(binding_id, cancel_generation, true, true)
+    }
+
+    /// Stop capture without the dictation extra-release buffer or Whisper
+    /// padding so Quick Note WAVs keep the original duration and energy.
+    pub fn stop_recording_raw(&self, binding_id: &str, cancel_generation: u64) -> Option<Vec<f32>> {
+        self.stop_recording_inner(binding_id, cancel_generation, false, false)
+    }
+
+    fn stop_recording_inner(
+        &self,
+        binding_id: &str,
+        cancel_generation: u64,
+        extra_buffer: bool,
+        pad_short: bool,
+    ) -> Option<Vec<f32>> {
         self.invalidate_recording_readiness();
         let mut state = self.state.lock().unwrap();
 
@@ -922,28 +938,32 @@ impl AudioRecordingManager {
                         // Optionally keep recording for a bit longer to capture trailing audio.
                         // This is only the explicit user setting; streaming VAD must not add
                         // hidden post-release capture time.
-                        let settings = get_settings(&self.app_handle);
-                        let cloud_first_ordinary =
-                            crate::cloud_gateway::should_defer_startup_model_load(&self.app_handle);
-                        let buffer_ms =
-                            crate::dictation_capture_policy::effective_release_buffer_ms(
-                                settings.extra_recording_buffer_ms,
-                                cloud_first_ordinary,
-                            );
-                        if buffer_ms > 0 {
-                            debug!(
-                                "Extra recording buffer: sleeping {}ms before stopping",
-                                buffer_ms
-                            );
-                            let started = Instant::now();
-                            let buffer = Duration::from_millis(buffer_ms);
-                            while started.elapsed() < buffer {
-                                if self.was_cancelled_since(cancel_generation) {
-                                    debug!("Recording stop cancelled during extra buffer");
-                                    break;
+                        if extra_buffer {
+                            let settings = get_settings(&self.app_handle);
+                            let cloud_first_ordinary =
+                                crate::cloud_gateway::should_defer_startup_model_load(
+                                    &self.app_handle,
+                                );
+                            let buffer_ms =
+                                crate::dictation_capture_policy::effective_release_buffer_ms(
+                                    settings.extra_recording_buffer_ms,
+                                    cloud_first_ordinary,
+                                );
+                            if buffer_ms > 0 {
+                                debug!(
+                                    "Extra recording buffer: sleeping {}ms before stopping",
+                                    buffer_ms
+                                );
+                                let started = Instant::now();
+                                let buffer = Duration::from_millis(buffer_ms);
+                                while started.elapsed() < buffer {
+                                    if self.was_cancelled_since(cancel_generation) {
+                                        debug!("Recording stop cancelled during extra buffer");
+                                        break;
+                                    }
+                                    let remaining = buffer.saturating_sub(started.elapsed());
+                                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
                                 }
-                                let remaining = buffer.saturating_sub(started.elapsed());
-                                std::thread::sleep(remaining.min(Duration::from_millis(25)));
                             }
                         }
 
@@ -988,7 +1008,7 @@ impl AudioRecordingManager {
                 // Pad if very short
                 let s_len = samples.len();
                 // debug!("Got {} samples", s_len);
-                if s_len < WHISPER_SAMPLE_RATE && s_len > 0 {
+                if pad_short && s_len < WHISPER_SAMPLE_RATE && s_len > 0 {
                     let mut padded = samples;
                     padded.resize(WHISPER_SAMPLE_RATE * 5 / 4, 0.0);
                     Some(padded)

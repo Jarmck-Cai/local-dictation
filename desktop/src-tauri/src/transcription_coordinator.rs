@@ -1041,6 +1041,14 @@ impl TranscriptionCoordinator {
             .ok_or_else(|| "meeting_dictation_busy".to_string())
     }
 
+    /// Claim the shared microphone slot for Quick Note capture only.
+    /// The permit must be dropped as soon as `source.wav` is saved.
+    pub fn try_claim_quick_note_capture(&self) -> Result<RecordingPermit, String> {
+        self.recording_gate
+            .try_claim()
+            .ok_or_else(|| "quick_note_capture_busy".to_string())
+    }
+
     /// Capture this identifier before spawning the matching stop pipeline.
     pub fn current_recording_id(&self) -> Option<u64> {
         match self.active_recording_id.load(Ordering::Acquire) {

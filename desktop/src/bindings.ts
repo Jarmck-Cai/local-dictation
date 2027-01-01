@@ -944,6 +944,86 @@ async isLaptop() : Promise<Result<boolean, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async quickNoteGetDirectoryInfo() : Promise<Result<QuickNoteDirectoryInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_get_directory_info") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteSetDirectory(path: string) : Promise<Result<QuickNoteDirectoryInfo, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_set_directory", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteListEntries() : Promise<Result<QuickNoteEntrySummary[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_list_entries") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteGetEntryDetail(noteId: string) : Promise<Result<QuickNoteEntryDetail, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_get_entry_detail", { noteId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteRetryEntry(noteId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_retry_entry", { noteId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteDeleteEntry(noteId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_delete_entry", { noteId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteOpenEntryFolder(noteId: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_open_entry_folder", { noteId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteOpenRootFolder() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_open_root_folder") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteStartRecording() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_start_recording") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async quickNoteStopRecording() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_stop_recording") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -1033,7 +1113,13 @@ vad_backend?: VadBackend;
  * not gated on this — that follows model capability. Migrated from the old
  * `overlay_position` (position `none` → style `None`).
  */
-overlay_style?: OverlayStyle; recognition_mode?: RecognitionMode; gateway_url?: string; gateway_auto_sync_vocabulary?: boolean }
+overlay_style?: OverlayStyle; recognition_mode?: RecognitionMode; gateway_url?: string; gateway_auto_sync_vocabulary?: boolean; 
+/**
+ * User-chosen Quick Note root. `None` means `{home}/Qingshu Notes`.
+ * Changing this only affects future recordings; in-flight jobs keep the
+ * folder snapshotted when capture started.
+ */
+quick_note_directory?: string | null }
 export type RecognitionMode = "cloud_first" | "local_only"
 export type AudioDevice = { index: string; name: string; is_default: boolean }
 export type AutoSubmitKey = "enter" | "ctrl_enter" | "cmd_enter"
@@ -1212,6 +1298,12 @@ export type TranscribeAcceleratorSetting = "auto" | "cpu" | "gpu"
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
 export type VadBackend = "silero" | "earshot"
 export type WindowsMicrophonePermissionStatus = { supported: boolean; overall_access: PermissionAccess; device_access: PermissionAccess; app_access: PermissionAccess; desktop_app_access: PermissionAccess }
+export type QuickNoteDirectoryInfo = { path: string; default_path: string; is_default: boolean; exists: boolean; writable: boolean; looks_like_sync_folder: boolean }
+export type QuickNoteEntrySummary = { id: string; folder_path: string; created_at: string; duration_ms: number; title: string | null; preview: string | null; status: string; failed_step: string | null; error: string | null; note_edited: boolean; has_audio: boolean; has_asr: boolean; has_note: boolean }
+export type QuickNoteEntryDetail = { summary: QuickNoteEntrySummary; note_markdown: string | null; asr_text: string | null; audio_path: string | null; retry_note_files: string[] }
+export type NoteCleanupRequest = { raw_text: string; language: string | null; hint_terms: string[] | null; duration_ms: number | null; recorded_at: string | null }
+export type NoteCleanupResponse = { title: string; faithful_markdown: string; ai_notes_markdown: string; provider: string; model: string; cleanup_ms: number; fallback_used: boolean; fallback_reason: string | null }
+export type QuickNoteCaptureStatus = { phase: string; duration_ms: number | null; message: string | null; note_id: string | null; recovery_path: string | null }
 
 /** tauri-specta globals **/
 

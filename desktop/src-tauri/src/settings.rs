@@ -553,6 +553,11 @@ pub struct AppSettings {
     /// Automatically sync confirmed and frequent technical vocabulary with the gateway.
     #[serde(default = "default_gateway_auto_sync_vocabulary")]
     pub gateway_auto_sync_vocabulary: bool,
+    /// User-chosen Quick Note root. `None` means `{home}/Qingshu Notes`.
+    /// Changing this only affects future recordings; in-flight jobs keep the
+    /// folder snapshotted when capture started.
+    #[serde(default)]
+    pub quick_note_directory: Option<String>,
 }
 
 fn default_gateway_auto_sync_vocabulary() -> bool {
@@ -989,6 +994,17 @@ pub fn get_default_settings() -> AppSettings {
         },
     );
 
+    bindings.insert(
+        "quick_note".to_string(),
+        ShortcutBinding {
+            id: "quick_note".to_string(),
+            name: "Quick Note".to_string(),
+            description: "Hold to record a Quick Note. Unbound by default; clearing the shortcut disables the global hotkey.".to_string(),
+            default_binding: String::new(),
+            current_binding: String::new(),
+        },
+    );
+
     AppSettings {
         settings_schema_version: default_settings_schema_version(),
         bindings,
@@ -1056,6 +1072,7 @@ pub fn get_default_settings() -> AppSettings {
         recognition_mode: RecognitionMode::CloudFirst,
         gateway_url: String::new(),
         gateway_auto_sync_vocabulary: default_gateway_auto_sync_vocabulary(),
+        quick_note_directory: None,
     }
 }
 
@@ -1316,6 +1333,11 @@ pub fn get_bindings(app: &AppHandle) -> HashMap<String, ShortcutBinding> {
     let settings = get_settings(app);
 
     settings.bindings
+}
+
+#[cfg(test)]
+pub(crate) fn merge_missing_bindings_for_test(stored: &mut HashMap<String, ShortcutBinding>) {
+    let _ = binding_defaults::merge_missing(stored, get_default_settings().bindings);
 }
 
 pub fn get_stored_binding(settings: &AppSettings, id: &str) -> Result<ShortcutBinding, String> {
