@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 mod live;
+mod live_coverage;
 mod vocabulary_sync;
 pub(crate) use live::AudioRoute;
 use vocabulary_sync::{
@@ -1039,6 +1040,63 @@ pub(crate) async fn dictate_with_session(
         match live.finish(live_budget, request).await {
             Ok(wire) => {
                 log::debug!("Live dictation finalized");
+                let stats = live_coverage::coverage_stats(samples, &wire.raw_text);
+                if live_coverage::should_fallback_to_batch(
+                    stats.audio_s,
+                    stats.voiced_s,
+                    &wire.raw_text,
+                ) {
+                    let remaining = budget.saturating_sub(started.elapsed());
+                    match dictate_batch(app, active, samples, remaining).await {
+                        Ok(batch_wire) => {
+                            let batch_units = live_coverage::effective_units(&batch_wire.raw_text);
+                            let adopted = live_coverage::should_adopt_batch(
+                                &wire.raw_text,
+                                Ok(batch_wire.raw_text.as_str()),
+                            );
+                            log::warn!(
+                                "Live transcript coverage guard: audio_s={:.1} voiced_s={:.1} live_units={} batch_units={} batch_adopted={}",
+                                stats.audio_s,
+                                stats.voiced_s,
+                                stats.live_units,
+                                batch_units,
+                                adopted
+                            );
+                            if adopted {
+                                if cleanup_sent.load(Ordering::Acquire) {
+                                    if let Some(guard) = guard {
+                                        let _ = dictation_cleanup::finish_gateway_cleanup(
+                                            app,
+                                            guard,
+                                            wire.fallback_reason.as_deref(),
+                                        );
+                                    }
+                                }
+                                // Live cleanup, if any, applied to the short
+                                // transcript. Re-run text cleanup on the batch
+                                // result through the ordinary batch path.
+                                cleanup_sent.store(false, Ordering::Release);
+                                return finish_batch_dictate(
+                                    app,
+                                    batch_wire,
+                                    cleanup,
+                                    &cleanup_sent,
+                                    budget,
+                                    started,
+                                )
+                                .await;
+                            }
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "Live transcript coverage guard: audio_s={:.1} voiced_s={:.1} live_units={} batch_units=0 batch_adopted=false",
+                                stats.audio_s,
+                                stats.voiced_s,
+                                stats.live_units
+                            );
+                        }
+                    }
+                }
                 if cleanup.mode_name() != "cloud" {
                     return Ok(process_unpolished(app, wire, cleanup, false).await);
                 }
@@ -1063,9 +1121,19 @@ pub(crate) async fn dictate_with_session(
                     result.cleanup_outcome.as_str(),
                     "off" | "cleaned" | "short_utterance_fast_path"
                 ) {
-                    dictation_cleanup::emit_status(app, "ready", None);
+                    dictation_cleanup::emit_status_if_broadcast(
+                        app,
+                        cleanup.broadcasts_ui_status(),
+                        "ready",
+                        None,
+                    );
                 } else {
-                    dictation_cleanup::emit_status(app, "fallback", None);
+                    dictation_cleanup::emit_status_if_broadcast(
+                        app,
+                        cleanup.broadcasts_ui_status(),
+                        "fallback",
+                        None,
+                    );
                 }
                 return Ok(result);
             }
@@ -1090,6 +1158,17 @@ pub(crate) async fn dictate_with_session(
         budget.saturating_sub(started.elapsed()),
     )
     .await?;
+    finish_batch_dictate(app, wire, cleanup, &cleanup_sent, budget, started).await
+}
+
+async fn finish_batch_dictate(
+    app: &AppHandle,
+    wire: WireDictateResponse,
+    cleanup: &CleanupSession,
+    cleanup_sent: &AtomicBool,
+    budget: Duration,
+    started: Instant,
+) -> Result<crate::actions::ProcessedTranscription, &'static str> {
     // When the socket may already have sent a cleanup authorization, the
     // batch retry recovers recognition only. Otherwise it can use the same
     // cancellable text-only route as local recognition.

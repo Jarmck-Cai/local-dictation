@@ -32,6 +32,18 @@ pub fn retry_should_overwrite(raw_text: &str) -> bool {
     !raw_text.trim().is_empty()
 }
 
+pub fn retry_cleanup_fallback(
+    post_process_requested: bool,
+    cleanup_outcome: &str,
+) -> (bool, Option<String>) {
+    let fallback = post_process_requested
+        && !matches!(
+            cleanup_outcome,
+            "cleaned" | "off" | "short_utterance_fast_path"
+        );
+    (fallback, fallback.then(|| cleanup_outcome.to_string()))
+}
+
 pub fn is_safe_recording_file_name(file_name: &str) -> bool {
     if file_name.is_empty() || file_name.len() > 255 {
         return false;
@@ -251,5 +263,15 @@ mod tests {
         apply("new raw", "new final", &mut raw, &mut processed);
         assert_eq!(raw, "new raw");
         assert_eq!(processed, "new final");
+    }
+
+    #[test]
+    fn retry_cleanup_fallback_reports_kept_raw_text() {
+        assert_eq!(retry_cleanup_fallback(true, "cleaned"), (false, None));
+        assert_eq!(
+            retry_cleanup_fallback(true, "cleanup_timeout"),
+            (true, Some("cleanup_timeout".into()))
+        );
+        assert_eq!(retry_cleanup_fallback(false, "off"), (false, None));
     }
 }
