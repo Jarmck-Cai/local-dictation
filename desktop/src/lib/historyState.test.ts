@@ -12,6 +12,7 @@ const entry = (id: number, text = String(id)): HistoryEntry => ({
   title: "",
   post_process_prompt: null,
   post_process_requested: false,
+  audio_exists: false,
 });
 const changes = [
   { action: "added" as const, entry: entry(4) },

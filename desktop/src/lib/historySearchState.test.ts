@@ -17,6 +17,7 @@ const row = (id: number, text = `synthetic-${id}`): HistoryEntry => ({
   post_processed_text: null,
   post_process_prompt: null,
   post_process_requested: false,
+  audio_exists: false,
 });
 let source = Array.from({ length: 350 }, (_, i) => row(350 - i));
 source[349].post_processed_text = "终稿专词";

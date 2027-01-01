@@ -19,6 +19,7 @@ const entry = (
   title: "",
   post_process_prompt: null,
   post_process_requested: false,
+  audio_exists: false,
   ...changes,
 });
 const timing = (

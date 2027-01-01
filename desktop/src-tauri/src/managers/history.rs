@@ -79,6 +79,9 @@ pub struct HistoryEntry {
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
     pub post_process_requested: bool,
+    /// Computed at read time: whether the retained WAV still exists in `recordings_dir`.
+    #[serde(default)]
+    pub audio_exists: bool,
 }
 
 pub struct HistoryManager {
@@ -232,7 +235,21 @@ impl HistoryManager {
             post_processed_text: row.get("post_processed_text")?,
             post_process_prompt: row.get("post_process_prompt")?,
             post_process_requested: row.get("post_process_requested")?,
+            audio_exists: false,
         })
+    }
+
+    fn attach_audio_status(&self, entry: &mut HistoryEntry) {
+        entry.audio_exists = crate::managers::history_audio::recording_wav_exists(
+            &self.recordings_dir,
+            &entry.file_name,
+        );
+    }
+
+    fn attach_audio_status_many(&self, entries: &mut [HistoryEntry]) {
+        for entry in entries {
+            self.attach_audio_status(entry);
+        }
     }
 
     pub fn recordings_dir(&self) -> &std::path::Path {
@@ -286,7 +303,10 @@ impl HistoryManager {
             post_processed_text,
             post_process_prompt,
             post_process_requested,
+            audio_exists: false,
         };
+        let mut entry = entry;
+        self.attach_audio_status(&mut entry);
 
         debug!("Saved history entry with id {}", entry.id);
 
@@ -331,13 +351,14 @@ impl HistoryManager {
             return Err(anyhow!("History entry {} not found", id));
         }
 
-        let entry = conn
+        let mut entry = conn
             .query_row(
                 "SELECT id, file_name, timestamp, saved, title, transcription_text, post_processed_text, post_process_prompt, post_process_requested
                  FROM transcription_history WHERE id = ?1",
                 params![id],
                 Self::map_history_entry,
             )?;
+        self.attach_audio_status(&mut entry);
 
         debug!("Updated transcription for history entry {}", id);
 
@@ -500,7 +521,15 @@ impl HistoryManager {
         anchor_id: Option<i64>,
     ) -> Result<HistorySearchPage> {
         let conn = self.get_connection()?;
-        Self::search_history_entries_with_conn(&conn, cursor, limit, query.as_deref(), anchor_id)
+        let mut page = Self::search_history_entries_with_conn(
+            &conn,
+            cursor,
+            limit,
+            query.as_deref(),
+            anchor_id,
+        )?;
+        self.attach_audio_status_many(&mut page.entries);
+        Ok(page)
     }
 
     fn search_history_entries_with_conn(
@@ -617,6 +646,7 @@ impl HistoryManager {
         if has_more {
             entries.pop();
         }
+        self.attach_audio_status_many(&mut entries);
 
         Ok(PaginatedHistory { entries, has_more })
     }
@@ -646,7 +676,11 @@ impl HistoryManager {
     /// Get the latest entry with non-empty transcription text.
     pub fn get_latest_completed_entry(&self) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
-        Self::get_latest_completed_entry_with_conn(&conn)
+        let mut entry = Self::get_latest_completed_entry_with_conn(&conn)?;
+        if let Some(entry) = entry.as_mut() {
+            self.attach_audio_status(entry);
+        }
+        Ok(entry)
     }
 
     /// The latest completed body remains available even after a paste failure
@@ -726,6 +760,25 @@ impl HistoryManager {
         self.recordings_dir.join(file_name)
     }
 
+    pub fn resolve_entry_wav(&self, file_name: &str) -> Result<PathBuf, &'static str> {
+        crate::managers::history_audio::resolve_existing_recording_wav(
+            &self.recordings_dir,
+            file_name,
+        )
+    }
+
+    pub fn export_entry_wav(
+        &self,
+        file_name: &str,
+        destination: &std::path::Path,
+    ) -> Result<(), &'static str> {
+        crate::managers::history_audio::export_history_wav(
+            &self.recordings_dir,
+            file_name,
+            destination,
+        )
+    }
+
     pub async fn get_entry_by_id(&self, id: i64) -> Result<Option<HistoryEntry>> {
         let conn = self.get_connection()?;
         let mut stmt = conn.prepare(
@@ -743,7 +796,10 @@ impl HistoryManager {
              WHERE id = ?1",
         )?;
 
-        let entry = stmt.query_row([id], Self::map_history_entry).optional()?;
+        let mut entry = stmt.query_row([id], Self::map_history_entry).optional()?;
+        if let Some(entry) = entry.as_mut() {
+            self.attach_audio_status(entry);
+        }
 
         Ok(entry)
     }
