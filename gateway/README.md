@@ -20,6 +20,7 @@
 | `POST /v1/dictate` | `Bearer <device_token>` | `multipart/form-data` 上传音频与元数据，返回原始转录及 `DictateResponse` 计时字段 |
 | `GET /v1/dictate/stream` | `Bearer <device_token>` | WebSocket 接收实时音频，结束录制后返回与整段接口相同的终稿结构 |
 | `POST /v1/cleanup` | `Bearer <device_token>` | JSON 文字整理，返回 `DictateResponse`，其中 `asr_ms` 为 `0` |
+| `POST /v1/notes/cleanup` | `Bearer <device_token>` | 随手记专用整理。JSON 字段为 `raw_text`、`language`、`hint_terms`、`duration_ms`、`recorded_at`，返回标题、忠实整理和可选 AI 备注 |
 
 ### 实时听写
 
@@ -32,6 +33,8 @@
 ### 整段听写与本机识别
 
 向 `/v1/dictate` 上传音频时，客户端设置 `cleanup_enabled: false`，以兼容旧版网关。网关 0.3.0 的该接口只识别。用户明确选择云端整理后，可将识别结果 POST 至 `/v1/cleanup`，JSON 字段为 `raw_text`、`strength`、`natural_paragraphs` 和 `hint_terms`。`raw_text` 最大 64 KiB，请求体最大 256 KiB。整理关闭时返回原文及 `cleanup_not_configured`。要停用服务器的整理功能，可将 `OPENAI_CLEANUP_MODEL` 设为空值。
+
+随手记使用独立的 `POST /v1/notes/cleanup`，不改变 `/v1/cleanup` 的听写护栏。`raw_text` 必填，空白返回 400，超过 128 KiB 返回 413。成功时返回 `title`、`faithful_markdown`、`ai_notes_markdown`、`provider`、`model`、`cleanup_ms`、`fallback_used` 和 `fallback_reason`。明确口误改口可以改数字；空正文、拒绝套话、极端截断或膨胀、上游超时或失败时仍返回 HTTP 200，并以 `fallback_used: true` 回退到原文。超时由 `GATEWAY_NOTE_CLEANUP_TIMEOUT_MS` 控制，默认 20000 毫秒。
 
 ### 可选整段回退
 

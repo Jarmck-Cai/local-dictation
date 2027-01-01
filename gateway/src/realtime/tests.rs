@@ -130,6 +130,7 @@ async fn expect_realtime_replay(stall_handshake: bool, openai_first: bool) {
         max_audio_bytes: DEFAULT_MAX_AUDIO_BYTES,
         asr_timeout_ms: 10_000,
         cleanup_timeout_ms: 1_000,
+        note_cleanup_timeout_ms: crate::DEFAULT_NOTE_CLEANUP_TIMEOUT_MS,
     };
     let state = AppState::new(config, VocabularyStore::open_in_memory().unwrap()).unwrap();
     let gateway = serve(build_router(state)).await;
