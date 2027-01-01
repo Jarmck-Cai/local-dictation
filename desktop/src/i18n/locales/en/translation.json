@@ -729,7 +729,12 @@
   },
   "overlay": {
     "transcribing": "Transcribing...",
-    "processing": "Processing..."
+    "processing": "Processing...",
+    "quickNotePreparing": "Quick note · Preparing",
+    "quickNoteRecording": "Quick note · Recording {{time}}",
+    "quickNoteSaved": "Recording saved · Transcribing",
+    "quickNoteBusy": "Quick note · Microphone busy",
+    "quickNoteError": "Quick note · Save failed"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} may be blocking 1 shortcut",
@@ -764,6 +769,7 @@
     "nav": {
       "general": "Settings",
       "history": "Recent transcripts",
+      "quickNotes": "Quick notes",
       "vocabulary": "Your vocabulary",
       "usage": "Usage"
     },

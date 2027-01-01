@@ -5,11 +5,18 @@ import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
 import { commands, events } from "@/bindings";
 import type {
+  QuickNoteCaptureStatus,
   StreamPhase,
   StreamPhaseEvent,
   StreamTextEvent,
   StreamWorkKind,
 } from "@/bindings";
+import {
+  formatQuickNoteDuration,
+  overlayAutoHideMs,
+  overlayVisibleForPhase,
+  QUICK_NOTE_CAPTURE_EVENT,
+} from "@/lib/quickNotes";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import { pasteErrorCode } from "@/lib/dictationState";
@@ -83,6 +90,13 @@ const RecordingOverlay: React.FC = () => {
   // True once live text overflows the cap. A top overlay fades its top edge only
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
+  const [quickNote, setQuickNote] = useState<QuickNoteCaptureStatus | null>(
+    null,
+  );
+  const [quickNoteElapsedMs, setQuickNoteElapsedMs] = useState(0);
+  const quickNoteVisibleRef = useRef(false);
+  const quickNoteStartedAt = useRef<number | null>(null);
+  const quickNoteHideTimer = useRef<number>();
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   const captureGenerationRef = useRef(0);
@@ -105,6 +119,8 @@ const RecordingOverlay: React.FC = () => {
           // Invalidate old copy promises/timers synchronously, before rendering
           // or async settings reads can observe a newer card or capture.
           copyController.show(update);
+          quickNoteVisibleRef.current = false;
+          setQuickNote(null);
           // Apply visibility before any async settings reads. A late read must not
           // replace a newer error or bring back an already dismissed indicator.
           setState(update.state);
@@ -153,6 +169,7 @@ const RecordingOverlay: React.FC = () => {
 
       const unlistenHide = await listen("hide-overlay", () => {
         if (disposed) return;
+        if (quickNoteVisibleRef.current) return;
         copyController.hide();
         setIsVisible(false);
         setPasteFailureCode("failed");
@@ -189,6 +206,38 @@ const RecordingOverlay: React.FC = () => {
         },
       );
 
+      const unlistenQuickNote = await listen<QuickNoteCaptureStatus>(
+        QUICK_NOTE_CAPTURE_EVENT,
+        (event) => {
+          if (disposed) return;
+          const payload = event.payload;
+          window.clearTimeout(quickNoteHideTimer.current);
+          if (!overlayVisibleForPhase(payload.phase)) {
+            quickNoteVisibleRef.current = false;
+            setQuickNote(null);
+            setIsVisible(false);
+            quickNoteStartedAt.current = null;
+            return;
+          }
+          if (payload.phase === "recording") {
+            quickNoteStartedAt.current = Date.now();
+            setQuickNoteElapsedMs(payload.duration_ms ?? 0);
+          }
+          quickNoteVisibleRef.current = true;
+          setQuickNote(payload);
+          setIsVisible(true);
+          void syncLanguageFromSettings();
+          const hideAfter = overlayAutoHideMs(payload.phase);
+          if (hideAfter !== null) {
+            quickNoteHideTimer.current = window.setTimeout(() => {
+              quickNoteVisibleRef.current = false;
+              setQuickNote(null);
+              setIsVisible(false);
+            }, hideAfter);
+          }
+        },
+      );
+
       const unlistenShortcutPaste = await listen<{ outcome?: string }>(
         "dictation-manual-paste",
         (event) => {
@@ -208,6 +257,7 @@ const RecordingOverlay: React.FC = () => {
         unlistenPhase();
         unlistenShortcutCopy();
         unlistenShortcutPaste();
+        unlistenQuickNote();
       };
     };
 
@@ -217,10 +267,20 @@ const RecordingOverlay: React.FC = () => {
     });
     return () => {
       disposed = true;
+      window.clearTimeout(quickNoteHideTimer.current);
       copyController.hide();
       cleanup?.();
     };
   }, [copyController]);
+
+  useEffect(() => {
+    if (quickNote?.phase !== "recording") return;
+    const id = window.setInterval(() => {
+      const started = quickNoteStartedAt.current;
+      if (started) setQuickNoteElapsedMs(Date.now() - started);
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [quickNote?.phase]);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
   useEffect(() => {
@@ -246,6 +306,41 @@ const RecordingOverlay: React.FC = () => {
   }, [session]);
 
   if (!isVisible) return null;
+
+  if (quickNote && overlayVisibleForPhase(quickNote.phase)) {
+    const time = formatQuickNoteDuration(quickNoteElapsedMs);
+    const label =
+      quickNote.phase === "preparing"
+        ? t("overlay.quickNotePreparing")
+        : quickNote.phase === "recording"
+          ? t("overlay.quickNoteRecording", { time })
+          : quickNote.phase === "saved"
+            ? t("overlay.quickNoteSaved")
+            : quickNote.phase === "busy"
+              ? t("overlay.quickNoteBusy")
+              : t("overlay.quickNoteError");
+    const working = quickNote.phase !== "recording";
+    return (
+      <div
+        dir={direction}
+        className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
+      >
+        <div
+          className={`scard compact quick-note ${working ? "cworking" : ""}`}
+        >
+          <div className="sbase">
+            <div className="sbase-l">
+              <span
+                className={`sdot ${quickNote.phase === "recording" ? "ready" : "arming"}`}
+              />
+            </div>
+            <span className="swork-label">{label}</span>
+            <div className="sbase-r" />
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (failures !== 0) {
     const blockedBeforeInput =

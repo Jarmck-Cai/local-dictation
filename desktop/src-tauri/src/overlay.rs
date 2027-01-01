@@ -11,6 +11,8 @@ mod overlay_notice;
 use overlay_notice::OverlayNotice;
 
 static OVERLAY_NOTICE: Mutex<OverlayNotice> = Mutex::new(OverlayNotice::new());
+static QUICK_NOTE_OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUICK_NOTE_OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, serde::Serialize)]
 struct OverlayUpdate {
@@ -98,6 +100,65 @@ fn register_failure_listeners(app_handle: &AppHandle) {
             queue_overlay_update(&app);
         }
     });
+    register_quick_note_overlay_listener(app_handle);
+}
+
+fn register_quick_note_overlay_listener(app_handle: &AppHandle) {
+    let app = app_handle.clone();
+    app_handle.listen("quick-note-capture-status", move |event| {
+        let payload = serde_json::from_str::<serde_json::Value>(event.payload()).ok();
+        let phase = payload
+            .as_ref()
+            .and_then(|value| value.get("phase"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match phase {
+            "preparing" | "recording" => show_quick_note_overlay(&app),
+            "saved" => {
+                show_quick_note_overlay(&app);
+                schedule_hide_quick_note_overlay(&app, 2200);
+            }
+            "busy" | "error" => {
+                show_quick_note_overlay(&app);
+                schedule_hide_quick_note_overlay(&app, 2800);
+            }
+            "empty_discarded" => hide_quick_note_overlay(&app),
+            _ => {}
+        }
+    });
+}
+
+fn show_quick_note_overlay(app_handle: &AppHandle) {
+    QUICK_NOTE_OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+    QUICK_NOTE_OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    let handle = app_handle.clone();
+    let _ = app_handle.run_on_main_thread(move || show_quick_note_overlay_on_main(&handle));
+}
+
+fn show_quick_note_overlay_on_main(app_handle: &AppHandle) {
+    if !QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    reveal_overlay_window(app_handle, "quick_note");
+}
+
+fn hide_quick_note_overlay(app_handle: &AppHandle) {
+    QUICK_NOTE_OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+    QUICK_NOTE_OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
+    queue_overlay_update(app_handle);
+}
+
+fn schedule_hide_quick_note_overlay(app_handle: &AppHandle, delay_ms: u64) {
+    let generation = QUICK_NOTE_OVERLAY_GEN.load(Ordering::SeqCst);
+    let app = app_handle.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        if QUICK_NOTE_OVERLAY_GEN.load(Ordering::SeqCst) == generation
+            && QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst)
+        {
+            hide_quick_note_overlay(&app);
+        }
+    });
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -154,6 +215,8 @@ fn overlay_dimensions(state: &str) -> (f64, f64) {
         (400.0, 220.0)
     } else if state == "streaming" {
         (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
+    } else if state == "quick_note" {
+        (320.0, OVERLAY_HEIGHT)
     } else {
         (OVERLAY_WIDTH, OVERLAY_HEIGHT)
     }
@@ -585,6 +648,9 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
 }
 
 fn show_overlay_state(app_handle: &AppHandle, state: &'static str) {
+    // Dictation capture owns the overlay; a leftover quick-note card must yield.
+    QUICK_NOTE_OVERLAY_ACTIVE.store(false, Ordering::SeqCst);
+    QUICK_NOTE_OVERLAY_GEN.fetch_add(1, Ordering::SeqCst);
     // Update before queueing window work: a pending hide must already see this
     // newer progress even if the main thread has not rendered it yet.
     OVERLAY_NOTICE
@@ -608,6 +674,9 @@ fn queue_overlay_update(app_handle: &AppHandle) {
 }
 
 fn sync_overlay_on_main(app_handle: &AppHandle) {
+    if QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
     // Queued requests always render the current snapshot, never the old phase
     // that originally requested a main-thread hop.
     let show_progress = settings::get_settings(app_handle).overlay_style != OverlayStyle::None;
@@ -636,87 +705,90 @@ fn sync_overlay_on_main(app_handle: &AppHandle) {
         hide_overlay_on_main(app_handle);
         return;
     };
+    if reveal_overlay_window(app_handle, state) {
+        if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+            // One payload keeps the underlying phase, sticky errors and capture
+            // readiness consistent when a covered recording is restored.
+            let _ = overlay_window.emit("overlay-update", update);
+        }
+    }
+}
+
+fn reveal_overlay_window(app_handle: &AppHandle, state: &str) -> bool {
     // Size the overlay for this state (compact vs. streaming), then position it.
     let (width, height) = overlay_dimensions(state);
-    if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
-        #[cfg(target_os = "linux")]
-        let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
-            let position = settings::get_settings(app_handle).overlay_position;
-            match overlay_window.gtk_window() {
-                Ok(gtk_window) => {
-                    configure_layer_shell_surface(&gtk_window, position, width, height)
-                }
-                Err(error) => log::error!("Failed to access GTK overlay window: {error}"),
-            }
-            let _ = overlay_window.show();
-            true
-        } else {
-            false
-        };
-        #[cfg(not(target_os = "linux"))]
-        let shown_with_layer_shell = false;
+    let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    let shown_with_layer_shell = if LAYER_SHELL_ACTIVE.load(Ordering::SeqCst) {
+        let position = settings::get_settings(app_handle).overlay_position;
+        match overlay_window.gtk_window() {
+            Ok(gtk_window) => configure_layer_shell_surface(&gtk_window, position, width, height),
+            Err(error) => log::error!("Failed to access GTK overlay window: {error}"),
+        }
+        let _ = overlay_window.show();
+        true
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "linux"))]
+    let shown_with_layer_shell = false;
 
-        if !shown_with_layer_shell {
-            let size_started = std::time::Instant::now();
-            #[cfg(not(target_os = "windows"))]
-            let _ =
-                overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
-            #[cfg(target_os = "windows")]
-            WINDOWS_OVERLAY_IS_STREAMING.store(state == "streaming", Ordering::Relaxed);
-            let size_elapsed = size_started.elapsed();
+    if !shown_with_layer_shell {
+        let size_started = std::time::Instant::now();
+        #[cfg(not(target_os = "windows"))]
+        let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize { width, height }));
+        #[cfg(target_os = "windows")]
+        WINDOWS_OVERLAY_IS_STREAMING.store(state == "streaming", Ordering::Relaxed);
+        let size_elapsed = size_started.elapsed();
 
-            let pos_started = std::time::Instant::now();
-            #[cfg(not(target_os = "windows"))]
-            let set_pos_elapsed =
-                if let Some((x, y)) = calculate_overlay_position(app_handle, width, height) {
-                    let set_pos_started = std::time::Instant::now();
-                    let _ = overlay_window
-                        .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
-                    set_pos_started.elapsed()
-                } else {
-                    std::time::Duration::ZERO
-                };
-            #[cfg(target_os = "windows")]
-            let set_pos_elapsed = {
+        let pos_started = std::time::Instant::now();
+        #[cfg(not(target_os = "windows"))]
+        let set_pos_elapsed =
+            if let Some((x, y)) = calculate_overlay_position(app_handle, width, height) {
                 let set_pos_started = std::time::Instant::now();
-                if let Err(error) =
-                    place_windows_overlay(app_handle, &overlay_window, width, height)
-                {
-                    log::error!("Failed to place recording overlay: {error}");
-                }
+                let _ = overlay_window
+                    .set_position(tauri::Position::Logical(tauri::LogicalPosition { x, y }));
                 set_pos_started.elapsed()
+            } else {
+                std::time::Duration::ZERO
             };
-            let pos_calc_elapsed = pos_started.elapsed() - set_pos_elapsed;
-
-            let show_started = std::time::Instant::now();
-            let _ = overlay_window.show();
-            let show_elapsed = show_started.elapsed();
-
-            // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
-            #[cfg(target_os = "windows")]
-            force_overlay_topmost(&overlay_window);
-
-            // Re-assert bounds after show(): the pre-show move crosses the DPI
-            // boundary, and tao's WM_DPICHANGED reflow clobbers the first placement.
-            #[cfg(target_os = "windows")]
+        #[cfg(target_os = "windows")]
+        let set_pos_elapsed = {
+            let set_pos_started = std::time::Instant::now();
             if let Err(error) = place_windows_overlay(app_handle, &overlay_window, width, height) {
-                log::error!("Failed to re-assert recording overlay position: {error}");
+                log::error!("Failed to place recording overlay: {error}");
             }
+            set_pos_started.elapsed()
+        };
+        let pos_calc_elapsed = pos_started.elapsed() - set_pos_elapsed;
 
-            log::debug!(
-                "overlay '{}': set_size={:?} pos_calc={:?} set_pos={:?} show={:?}",
-                state,
-                size_elapsed,
-                pos_calc_elapsed,
-                set_pos_elapsed,
-                show_elapsed
-            );
+        let show_started = std::time::Instant::now();
+        let _ = overlay_window.show();
+        let show_elapsed = show_started.elapsed();
+
+        // On Windows, aggressively re-assert "topmost" in the native Z-order after showing
+        #[cfg(target_os = "windows")]
+        force_overlay_topmost(&overlay_window);
+
+        // Re-assert bounds after show(): the pre-show move crosses the DPI
+        // boundary, and tao's WM_DPICHANGED reflow clobbers the first placement.
+        #[cfg(target_os = "windows")]
+        if let Err(error) = place_windows_overlay(app_handle, &overlay_window, width, height) {
+            log::error!("Failed to re-assert recording overlay position: {error}");
         }
 
-        // One payload keeps the underlying phase, sticky errors and capture
-        // readiness consistent when a covered recording is restored.
-        let _ = overlay_window.emit("overlay-update", update);
+        log::debug!(
+            "overlay '{}': set_size={:?} pos_calc={:?} set_pos={:?} show={:?}",
+            state,
+            size_elapsed,
+            pos_calc_elapsed,
+            set_pos_elapsed,
+            show_elapsed
+        );
     }
+    true
 }
 
 /// Notify the visible recording overlay that the input stream has delivered its
@@ -811,6 +883,9 @@ pub fn hide_recording_overlay(app_handle: &AppHandle) {
 }
 
 fn hide_overlay_on_main(app_handle: &AppHandle) {
+    if QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
+        return;
+    }
     let show_progress = settings::get_settings(app_handle).overlay_style != OverlayStyle::None;
     let ticket = {
         let notice = OVERLAY_NOTICE.lock().unwrap_or_else(|e| e.into_inner());

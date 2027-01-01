@@ -726,7 +726,12 @@
   },
   "overlay": {
     "transcribing": "正在转录...",
-    "processing": "处理中..."
+    "processing": "处理中...",
+    "quickNotePreparing": "随手记 · 准备中",
+    "quickNoteRecording": "随手记 · 录音中 {{time}}",
+    "quickNoteSaved": "录音已保存 · 正在转录",
+    "quickNoteBusy": "随手记 · 麦克风忙",
+    "quickNoteError": "随手记 · 保存失败"
   },
   "whatsNew": {
     "title": "Handy v{{version}} 新功能"
@@ -764,6 +769,7 @@
     "nav": {
       "general": "设置",
       "history": "最近转录",
+      "quickNotes": "随手记",
       "vocabulary": "专属词库",
       "usage": "使用统计"
     },
