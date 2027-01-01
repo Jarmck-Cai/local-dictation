@@ -4,6 +4,8 @@ pub mod auth;
 pub mod batch_asr;
 mod experiment;
 pub mod monthly_budget;
+pub mod note_cleanup;
+pub mod note_policy;
 pub mod policy;
 mod realtime;
 pub mod upstream;
@@ -30,8 +32,11 @@ pub const DEFAULT_OPENAI_CLEANUP_SERVICE_TIER: &str = "fast";
 pub const DEFAULT_MAX_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_ASR_TIMEOUT_MS: u64 = 20_000;
 pub const DEFAULT_CLEANUP_TIMEOUT_MS: u64 = 8_000;
+pub const DEFAULT_NOTE_CLEANUP_TIMEOUT_MS: u64 = 20_000;
 const MAX_CLEANUP_BODY_BYTES: usize = 256 * 1024;
 const MAX_CLEANUP_RAW_BYTES: usize = 64 * 1024;
+const MAX_NOTE_CLEANUP_BODY_BYTES: usize = 512 * 1024;
+const MAX_NOTE_CLEANUP_RAW_BYTES: usize = 128 * 1024;
 
 fn parse_env_flag(name: &str) -> Result<bool, String> {
     match std::env::var(name).as_deref() {
@@ -84,6 +89,7 @@ pub struct GatewayConfig {
     pub max_audio_bytes: usize,
     pub asr_timeout_ms: u64,
     pub cleanup_timeout_ms: u64,
+    pub note_cleanup_timeout_ms: u64,
 }
 
 impl GatewayConfig {
@@ -144,6 +150,11 @@ impl GatewayConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .map(|v| v.clamp(1_000, 30_000))
             .unwrap_or(DEFAULT_CLEANUP_TIMEOUT_MS);
+        let note_cleanup_timeout_ms = std::env::var("GATEWAY_NOTE_CLEANUP_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|v| v.clamp(1_000, 120_000))
+            .unwrap_or(DEFAULT_NOTE_CLEANUP_TIMEOUT_MS);
 
         let config = Self {
             bind_addr,
@@ -161,6 +172,7 @@ impl GatewayConfig {
             max_audio_bytes,
             asr_timeout_ms,
             cleanup_timeout_ms,
+            note_cleanup_timeout_ms,
         };
         if let Some(batch_asr) = &config.batch_asr {
             batch_asr.validate_openai(&config)?;
@@ -275,6 +287,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/cleanup",
             post(handle_cleanup).layer(DefaultBodyLimit::max(MAX_CLEANUP_BODY_BYTES)),
+        )
+        .route(
+            "/v1/notes/cleanup",
+            post(handle_note_cleanup).layer(DefaultBodyLimit::max(MAX_NOTE_CLEANUP_BODY_BYTES)),
         )
         .layer(DefaultBodyLimit::max(body_limit))
         .with_state(state)
@@ -674,6 +690,167 @@ fn cleanup_payload_too_large() -> ApiError {
     }
 }
 
+#[derive(Deserialize)]
+pub struct NoteCleanupRequest {
+    raw_text: String,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    hint_terms: Option<Vec<String>>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    recorded_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NoteCleanupResponse {
+    pub title: String,
+    pub faithful_markdown: String,
+    pub ai_notes_markdown: String,
+    pub provider: String,
+    pub model: String,
+    pub cleanup_ms: u64,
+    pub fallback_used: bool,
+    pub fallback_reason: Option<String>,
+}
+
+async fn handle_note_cleanup(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+) -> Result<Json<NoteCleanupResponse>, ApiError> {
+    let device_id = authenticate(&state, request.headers())?.to_string();
+    let Json(payload) = Json::<NoteCleanupRequest>::from_request(request, &state)
+        .await
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                note_cleanup_payload_too_large()
+            } else {
+                ApiError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_note_cleanup_payload",
+                }
+            }
+        })?;
+    if payload.raw_text.len() > MAX_NOTE_CLEANUP_RAW_BYTES {
+        return Err(note_cleanup_payload_too_large());
+    }
+    if payload.raw_text.trim().is_empty() {
+        return Err(ApiError {
+            status: StatusCode::BAD_REQUEST,
+            code: "empty_note_raw_text",
+        });
+    }
+    Ok(Json(apply_note_cleanup(&state, &device_id, payload).await))
+}
+
+fn note_cleanup_payload_too_large() -> ApiError {
+    ApiError {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        code: "note_cleanup_payload_too_large",
+    }
+}
+
+async fn apply_note_cleanup(
+    state: &AppState,
+    device_id: &str,
+    payload: NoteCleanupRequest,
+) -> NoteCleanupResponse {
+    let model = state
+        .config
+        .openai_cleanup_model
+        .clone()
+        .unwrap_or_default();
+    let provider = if state.config.cleanup_configured() {
+        "openai".to_string()
+    } else {
+        String::new()
+    };
+    let fallback =
+        |reason: &str, cleanup_ms: u64, provider: String, model: String| NoteCleanupResponse {
+            title: note_policy::fallback_title(&payload.raw_text),
+            faithful_markdown: payload.raw_text.clone(),
+            ai_notes_markdown: String::new(),
+            provider,
+            model,
+            cleanup_ms,
+            fallback_used: true,
+            fallback_reason: Some(reason.into()),
+        };
+
+    if !state.config.cleanup_configured() {
+        log::info!(
+            "note_cleanup_fallback device={device_id} cleanup_ms=0 reason=cleanup_not_configured raw_bytes={}",
+            payload.raw_text.len()
+        );
+        return fallback("cleanup_not_configured", 0, provider, model);
+    }
+
+    let (Some(api_key), Some(cleanup_model)) = (
+        state.config.openai_api_key.as_ref(),
+        state.config.openai_cleanup_model.as_deref(),
+    ) else {
+        return fallback("cleanup_not_configured", 0, provider, model);
+    };
+
+    let hint_terms = payload.hint_terms.clone().unwrap_or_default();
+    let terms = state
+        .vocab
+        .select_cleanup_terms(&payload.raw_text, &hint_terms, 48);
+    let language = note_cleanup::sanitize_note_language(payload.language.as_deref());
+    let recorded_at = note_cleanup::sanitize_recorded_at(payload.recorded_at.as_deref());
+    let reserve_budget = |micros| state.reserve_openai(micros);
+    let cleanup_started = Instant::now();
+    let cleanup_result = note_cleanup::cleanup_note_openai(
+        &state.http,
+        note_cleanup::OpenAiNoteCleanupRequest {
+            base_url: &state.config.openai_base_url,
+            api_key,
+            model: cleanup_model,
+            raw: &payload.raw_text,
+            language: language.as_deref(),
+            terms: &terms,
+            duration_ms: payload.duration_ms,
+            recorded_at: recorded_at.as_deref(),
+            timeout_ms: state.config.note_cleanup_timeout_ms,
+            service_tier: &state.config.openai_cleanup_service_tier,
+            reserve_budget: state
+                .config
+                .openai_monthly_budget
+                .as_ref()
+                .map(|_| &reserve_budget as &(dyn Fn(u64) -> Result<(), &'static str> + Sync)),
+        },
+    )
+    .await;
+    let cleanup_ms = cleanup_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+    match cleanup_result {
+        Ok(parsed) => {
+            log::info!(
+                "note_cleanup_ok device={device_id} cleanup_ms={cleanup_ms} raw_bytes={}",
+                payload.raw_text.len()
+            );
+            NoteCleanupResponse {
+                title: parsed.title,
+                faithful_markdown: parsed.faithful_markdown,
+                ai_notes_markdown: parsed.ai_notes_markdown,
+                provider,
+                model,
+                cleanup_ms,
+                fallback_used: false,
+                fallback_reason: None,
+            }
+        }
+        Err(reason) => {
+            log::warn!(
+                "note_cleanup_fallback device={device_id} cleanup_ms={cleanup_ms} reason={reason} raw_bytes={}",
+                payload.raw_text.len()
+            );
+            fallback(reason, cleanup_ms, provider, model)
+        }
+    }
+}
+
 struct DictateContext {
     device_id: String,
     meta: DictateMetadata,
@@ -845,6 +1022,7 @@ mod monthly_gateway_tests {
                 max_audio_bytes: DEFAULT_MAX_AUDIO_BYTES,
                 asr_timeout_ms: DEFAULT_ASR_TIMEOUT_MS,
                 cleanup_timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
+                note_cleanup_timeout_ms: DEFAULT_NOTE_CLEANUP_TIMEOUT_MS,
             },
             VocabularyStore::open_in_memory().unwrap(),
         )
@@ -971,6 +1149,7 @@ mod cleanup_trial_decoupling_tests {
             max_audio_bytes: DEFAULT_MAX_AUDIO_BYTES,
             asr_timeout_ms: DEFAULT_ASR_TIMEOUT_MS,
             cleanup_timeout_ms: DEFAULT_CLEANUP_TIMEOUT_MS,
+            note_cleanup_timeout_ms: DEFAULT_NOTE_CLEANUP_TIMEOUT_MS,
         };
         assert!(config.cleanup_configured());
     }

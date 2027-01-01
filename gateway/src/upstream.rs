@@ -374,7 +374,7 @@ fn token_limit(raw: &str) -> usize {
         .clamp(512, 8192)
 }
 
-fn openai_cleanup_cost(
+pub(crate) fn openai_cleanup_cost(
     instructions: &str,
     raw: &str,
     max_output_tokens: usize,
@@ -493,14 +493,14 @@ pub async fn cleanup_openai(
     policy::validate_cleanup_text(raw, &candidate)
 }
 
-fn openai_authorization(api_key: &SecretString) -> Result<HeaderValue, &'static str> {
+pub(crate) fn openai_authorization(api_key: &SecretString) -> Result<HeaderValue, &'static str> {
     let mut value = HeaderValue::from_bytes(&[b"Bearer ".as_slice(), api_key.as_bytes()].concat())
         .map_err(|_| "invalid_openai_api_key")?;
     value.set_sensitive(true);
     Ok(value)
 }
 
-fn completed_output_text(body: &Value) -> Result<String, &'static str> {
+pub(crate) fn completed_output_text(body: &Value) -> Result<String, &'static str> {
     if body["status"] != "completed"
         || !body["error"].is_null()
         || !body["incomplete_details"].is_null()
@@ -528,7 +528,7 @@ fn completed_output_text(body: &Value) -> Result<String, &'static str> {
     Ok(candidate)
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     response: &mut reqwest::Response,
     timeout_code: &'static str,
     fail_code: &'static str,

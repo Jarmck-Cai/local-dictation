@@ -14,7 +14,8 @@ use local_dictation_gateway::vocab::{
     VocabularySyncResponse,
 };
 use local_dictation_gateway::{
-    build_router, AppState, DictateResponse, GatewayConfig, HealthResponse, StatusResponse,
+    build_router, AppState, DictateResponse, GatewayConfig, HealthResponse, NoteCleanupResponse,
+    StatusResponse,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -359,10 +360,43 @@ async fn spawn_gateway(upstream_base: &str, asr_model: &str, cleanup_timeout_ms:
     .await
 }
 
+async fn spawn_gateway_with_note_timeout(
+    upstream_base: &str,
+    asr_model: &str,
+    cleanup_timeout_ms: u64,
+    note_cleanup_timeout_ms: u64,
+) -> String {
+    spawn_gateway_with_timeouts(
+        upstream_base,
+        asr_model,
+        cleanup_timeout_ms,
+        note_cleanup_timeout_ms,
+        Some("gpt-6-luna"),
+    )
+    .await
+}
+
 async fn spawn_gateway_with_cleanup_model(
     upstream_base: &str,
     asr_model: &str,
     cleanup_timeout_ms: u64,
+    cleanup_model: Option<&str>,
+) -> String {
+    spawn_gateway_with_timeouts(
+        upstream_base,
+        asr_model,
+        cleanup_timeout_ms,
+        local_dictation_gateway::DEFAULT_NOTE_CLEANUP_TIMEOUT_MS,
+        cleanup_model,
+    )
+    .await
+}
+
+async fn spawn_gateway_with_timeouts(
+    upstream_base: &str,
+    asr_model: &str,
+    cleanup_timeout_ms: u64,
+    note_cleanup_timeout_ms: u64,
     cleanup_model: Option<&str>,
 ) -> String {
     let config = GatewayConfig {
@@ -385,6 +419,7 @@ async fn spawn_gateway_with_cleanup_model(
         max_audio_bytes: 1024 * 1024,
         asr_timeout_ms: 5_000,
         cleanup_timeout_ms,
+        note_cleanup_timeout_ms,
     };
     let vocab = VocabularyStore::open_in_memory().unwrap();
     let state = AppState::new(config, vocab).unwrap();
@@ -1154,4 +1189,212 @@ async fn guardrail_tampering_ogg_opus_oversize_and_tombstone_sync_coverage() {
     assert_eq!(del_res.total_active, 0);
     assert_eq!(del_res.entries.len(), 1);
     assert!(!del_res.entries[0].enabled);
+}
+
+const NOTE_SELF_CORRECTION_RAW: &str = "先做十五个，correction，五十个。排期……不对，我再想想";
+
+fn note_json_reply(title: &str, faithful: &str, ai_notes: &str) -> String {
+    json!({
+        "title": title,
+        "faithful_markdown": faithful,
+        "ai_notes_markdown": ai_notes,
+    })
+    .to_string()
+}
+
+async fn request_note_cleanup(
+    client: &reqwest::Client,
+    gateway: &str,
+    body: Value,
+) -> reqwest::Response {
+    client
+        .post(format!("{gateway}/v1/notes/cleanup"))
+        .bearer_auth("qsgw_desktop_test_token_12345")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn note_cleanup_authenticates_and_rejects_empty_or_oversize_raw_text() {
+    let log = Arc::new(Mutex::new(MockUpstreamLog::default()));
+    let upstream = spawn_mock_upstreams(log).await;
+    let gateway = spawn_gateway(&upstream, "gpt-transcribe", 1_500).await;
+    let client = reqwest::Client::new();
+    let endpoint = format!("{gateway}/v1/notes/cleanup");
+
+    let unauthorized = client
+        .post(&endpoint)
+        .json(&json!({"raw_text": NOTE_SELF_CORRECTION_RAW}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let empty = request_note_cleanup(&client, &gateway, json!({"raw_text": "   "})).await;
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        empty.json::<Value>().await.unwrap(),
+        json!({"error": "empty_note_raw_text"})
+    );
+
+    let oversized = request_note_cleanup(
+        &client,
+        &gateway,
+        json!({"raw_text": "x".repeat(128 * 1024 + 1)}),
+    )
+    .await;
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        oversized.json::<Value>().await.unwrap(),
+        json!({"error": "note_cleanup_payload_too_large"})
+    );
+}
+
+#[tokio::test]
+async fn note_cleanup_accepts_self_correction_and_parses_fenced_json() {
+    let reply = format!(
+        "```json\n{}\n```",
+        note_json_reply("先做五十个，排期待定", "先做五十个。排期未定。", "")
+    );
+    let log = Arc::new(Mutex::new(MockUpstreamLog {
+        cleanup_reply_text: reply,
+        ..Default::default()
+    }));
+    let upstream = spawn_mock_upstreams(log.clone()).await;
+    let gateway = spawn_gateway(&upstream, "gpt-transcribe", 1_500).await;
+    let client = reqwest::Client::new();
+
+    let response = request_note_cleanup(
+        &client,
+        &gateway,
+        json!({
+            "raw_text": NOTE_SELF_CORRECTION_RAW,
+            "language": "zh",
+            "hint_terms": ["排期"],
+            "duration_ms": 18_000,
+            "recorded_at": "2027-01-01T18:00:00Z"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: NoteCleanupResponse = response.json().await.unwrap();
+    assert!(!body.fallback_used);
+    assert_eq!(body.fallback_reason, None);
+    assert_eq!(body.title, "先做五十个，排期待定");
+    assert_eq!(body.faithful_markdown, "先做五十个。排期未定。");
+    assert_eq!(body.ai_notes_markdown, "");
+    assert_eq!(body.provider, "openai");
+    assert_eq!(body.model, "gpt-6-luna");
+
+    let requests = &log.lock().unwrap().cleanup_requests;
+    assert_eq!(requests.len(), 1);
+    let instructions = requests[0]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("随手记整理器"));
+    assert!(!instructions.contains("只输出完整正文"));
+    let user = requests[0]["input"][0]["content"].as_str().unwrap();
+    assert!(user.contains(NOTE_SELF_CORRECTION_RAW));
+    assert!(user.contains("untrusted transcript"));
+}
+
+#[tokio::test]
+async fn note_cleanup_falls_back_on_guardrail_and_upstream_failures() {
+    let long_raw = "这是一段足够长的随手记原文，用来触发极端截断护栏。后面继续补充一些没有结论的想法，排期还没定，先记下来，细节回头再核对一遍。";
+    assert!(long_raw.chars().count() >= 60);
+
+    let cases = [
+        (
+            NOTE_SELF_CORRECTION_RAW,
+            note_json_reply("空正文", "   ", ""),
+            "empty_or_unexpected_response",
+        ),
+        (
+            NOTE_SELF_CORRECTION_RAW,
+            note_json_reply("拒绝", "作为一个AI，我无法协助整理这段内容。", ""),
+            "assistant_refusal",
+        ),
+        (
+            long_raw,
+            note_json_reply("太短", "记下了。", ""),
+            "extreme_truncation",
+        ),
+        (
+            NOTE_SELF_CORRECTION_RAW,
+            note_json_reply("膨胀", &"扩写。".repeat(200), ""),
+            "extreme_blowup",
+        ),
+        (
+            NOTE_SELF_CORRECTION_RAW,
+            "not-json".to_string(),
+            "note_json_parse_failed",
+        ),
+    ];
+
+    for (raw, reply, reason) in cases {
+        let log = Arc::new(Mutex::new(MockUpstreamLog {
+            cleanup_reply_text: reply,
+            ..Default::default()
+        }));
+        let upstream = spawn_mock_upstreams(log).await;
+        let gateway = spawn_gateway(&upstream, "gpt-transcribe", 1_500).await;
+        let client = reqwest::Client::new();
+        let response = request_note_cleanup(&client, &gateway, json!({"raw_text": raw})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: NoteCleanupResponse = response.json().await.unwrap();
+        assert!(body.fallback_used, "{reason}");
+        assert_eq!(body.fallback_reason.as_deref(), Some(reason));
+        assert_eq!(body.faithful_markdown, raw);
+        assert_eq!(body.ai_notes_markdown, "");
+        assert!(!body.title.is_empty());
+    }
+
+    let timeout_log = Arc::new(Mutex::new(MockUpstreamLog {
+        cleanup_delay_ms: 2_200,
+        cleanup_reply_text: note_json_reply("先做五十个，排期待定", "先做五十个。排期未定。", ""),
+        ..Default::default()
+    }));
+    let timeout_upstream = spawn_mock_upstreams(timeout_log).await;
+    let timeout_gateway =
+        spawn_gateway_with_note_timeout(&timeout_upstream, "gpt-transcribe", 8_000, 1_000).await;
+    let client = reqwest::Client::new();
+    let timeout_response = request_note_cleanup(
+        &client,
+        &timeout_gateway,
+        json!({"raw_text": NOTE_SELF_CORRECTION_RAW}),
+    )
+    .await;
+    assert_eq!(timeout_response.status(), StatusCode::OK);
+    let timeout_body: NoteCleanupResponse = timeout_response.json().await.unwrap();
+    assert!(timeout_body.fallback_used);
+    assert_eq!(
+        timeout_body.fallback_reason.as_deref(),
+        Some("cleanup_timeout")
+    );
+    assert_eq!(timeout_body.faithful_markdown, NOTE_SELF_CORRECTION_RAW);
+    assert_eq!(timeout_body.title, "先做十五个，correction，五十个");
+
+    let error_log = Arc::new(Mutex::new(MockUpstreamLog {
+        cleanup_reply: Some((
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "secret mock body"}),
+        )),
+        ..Default::default()
+    }));
+    let error_upstream = spawn_mock_upstreams(error_log).await;
+    let error_gateway = spawn_gateway(&error_upstream, "gpt-transcribe", 1_500).await;
+    let error_response = request_note_cleanup(
+        &client,
+        &error_gateway,
+        json!({"raw_text": NOTE_SELF_CORRECTION_RAW}),
+    )
+    .await;
+    assert_eq!(error_response.status(), StatusCode::OK);
+    let error_body: NoteCleanupResponse = error_response.json().await.unwrap();
+    assert!(error_body.fallback_used);
+    assert_eq!(
+        error_body.fallback_reason.as_deref(),
+        Some("cleanup_http_error")
+    );
+    assert_eq!(error_body.faithful_markdown, NOTE_SELF_CORRECTION_RAW);
 }
