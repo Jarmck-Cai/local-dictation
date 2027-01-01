@@ -238,7 +238,7 @@
   display: grid;
   grid-template-columns:
     var(--qs-time-width) minmax(0, 1fr) var(--qs-toggle-width)
-    28px;
+    auto;
   column-gap: var(--qs-row-gap);
   align-items: start;
   padding: 12px 5px;
@@ -308,14 +308,24 @@
 .qs-record-full {
   grid-area: 1 / 2;
   min-width: 0;
+  max-height: 14rem;
+  overflow-y: auto;
   white-space: pre-wrap;
   cursor: text;
   user-select: text;
 }
 
-.qs-record-row .qs-copy {
+.qs-record-actions {
   display: flex;
   grid-area: 1 / 4;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.qs-record-row .qs-copy,
+.qs-retry-quick {
+  display: flex;
   align-items: center;
   justify-content: center;
   padding-inline: 0;
@@ -323,16 +333,57 @@
   opacity: 0;
 }
 
+.qs-retry-quick {
+  min-width: 28px;
+  min-height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.qs-retry-quick.qs-retry-confirm {
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--qs-green);
+  color: var(--qs-green);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  opacity: 1;
+}
+
+.qs-retry-spin {
+  animation: qs-retry-spin 0.8s linear infinite;
+}
+
+@keyframes qs-retry-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .qs-record[data-latest="true"] .qs-record-row .qs-copy,
+.qs-record[data-latest="true"] .qs-record-row .qs-retry-quick,
 .qs-record:hover .qs-record-row .qs-copy,
-.qs-record:focus-within .qs-record-row .qs-copy {
+.qs-record:hover .qs-record-row .qs-retry-quick,
+.qs-record:focus-within .qs-record-row .qs-copy,
+.qs-record:focus-within .qs-record-row .qs-retry-quick {
   opacity: 1;
 }
 
 @media (hover: none) {
-  .qs-record-row .qs-copy {
+  .qs-record-row .qs-copy,
+  .qs-record-row .qs-retry-quick {
     opacity: 1;
   }
+}
+
+.qs-record-audio-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .qs-record-details {

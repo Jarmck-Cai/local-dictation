@@ -1,4 +1,3 @@
-use crate::actions::process_transcription_output;
 use crate::managers::{
     history::{HistoryEntry, HistoryManager, HistorySearchPage, PaginatedHistory},
     history_audio::{
@@ -19,6 +18,9 @@ pub struct HistoryRetryResult {
     pub entry: HistoryEntry,
     /// `"cloud"` after a successful `/v1/dictate` batch retry, `"local"` in local-only mode.
     pub engine: String,
+    /// True when recognition succeeded but cleanup kept the raw transcript.
+    pub cleanup_fallback: bool,
+    pub cleanup_reason: Option<String>,
 }
 
 #[tauri::command]
@@ -129,6 +131,8 @@ fn persist_retry_result(
     post_processed_text: Option<String>,
     post_process_prompt: Option<String>,
     engine: &str,
+    cleanup_fallback: bool,
+    cleanup_reason: Option<String>,
 ) -> Result<HistoryRetryResult, String> {
     if !retry_should_overwrite(&transcription_text) {
         return Err(EMPTY_TRANSCRIPTION.to_string());
@@ -144,6 +148,8 @@ fn persist_retry_result(
     Ok(HistoryRetryResult {
         entry,
         engine: engine.to_string(),
+        cleanup_fallback,
+        cleanup_reason,
     })
 }
 
@@ -163,7 +169,8 @@ pub async fn retry_history_entry_transcription(
 
     let samples = load_history_wav_samples(&history_manager, &entry.file_name).await?;
     let settings = get_settings(&app);
-    let cleanup_session = crate::dictation_cleanup::capture_session(&app);
+    let mut cleanup_session = crate::dictation_cleanup::capture_session(&app);
+    cleanup_session.suppress_ui_status();
     let mut gateway_session = crate::cloud_gateway::capture_session(&app, &cleanup_session);
     let route = history_retry_route(settings.recognition_mode, gateway_session.is_active());
 
@@ -187,14 +194,23 @@ pub async fn retry_history_entry_transcription(
             )
             .await
             {
-                Ok(processed) => persist_retry_result(
-                    &history_manager,
-                    id,
-                    processed.raw_text,
-                    processed.post_processed_text,
-                    processed.post_process_prompt,
-                    "cloud",
-                ),
+                Ok(processed) => {
+                    let (cleanup_fallback, cleanup_reason) =
+                        crate::managers::history_audio::retry_cleanup_fallback(
+                            processed.post_process_requested,
+                            &processed.cleanup_outcome,
+                        );
+                    persist_retry_result(
+                        &history_manager,
+                        id,
+                        processed.raw_text,
+                        processed.post_processed_text,
+                        processed.post_process_prompt,
+                        "cloud",
+                        cleanup_fallback,
+                        cleanup_reason,
+                    )
+                }
                 Err(reason) => {
                     log::warn!(
                         "History retry {} cloud batch failed ({reason}); original record kept",
@@ -219,8 +235,13 @@ pub async fn retry_history_entry_transcription(
             }
 
             let processed =
-                process_transcription_output(&app, &transcription, entry.post_process_requested)
+                crate::actions::process_with_session(&app, &transcription, &cleanup_session, true)
                     .await;
+            let (cleanup_fallback, cleanup_reason) =
+                crate::managers::history_audio::retry_cleanup_fallback(
+                    processed.post_process_requested,
+                    &processed.cleanup_outcome,
+                );
             persist_retry_result(
                 &history_manager,
                 id,
@@ -228,6 +249,8 @@ pub async fn retry_history_entry_transcription(
                 processed.post_processed_text,
                 processed.post_process_prompt,
                 "local",
+                cleanup_fallback,
+                cleanup_reason,
             )
         }
     }

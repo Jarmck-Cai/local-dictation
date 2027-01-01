@@ -6,11 +6,13 @@ import {
   useState,
 } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   Check,
   ChevronDown,
   Copy,
   Download,
+  FolderOpen,
   RefreshCw,
   Search,
   Trash2,
@@ -26,6 +28,22 @@ import {
   type CorrectionDraft,
 } from "@/lib/historySearchState";
 import { historyFinalText } from "@/lib/usageSummary";
+import {
+  HISTORY_CORRECTION_COLLAPSED_BY_DEFAULT,
+  HISTORY_FULL_TEXT_MAX_HEIGHT,
+} from "@/lib/historyCardLayout";
+import {
+  exportedFileName,
+  HISTORY_EXPORT_TOAST_DURATION_MS,
+  revealExportedRecording,
+  withWavExtension as withExportWavExtension,
+} from "@/lib/historyExportToast";
+import {
+  HISTORY_RETRY_CONFIRM_TIMEOUT_MS,
+  idleHistoryInlineConfirm,
+  reduceHistoryInlineConfirm,
+} from "@/lib/historyInlineConfirm";
+import { historyRetrySuccessKey } from "@/lib/historyRetryToast";
 import { Button } from "../../ui/Button";
 import { copyToClipboard } from "./clipboard";
 import {
@@ -63,8 +81,7 @@ const defaultExportFileName = (entry: HistoryEntry) => {
   return `qingshu-${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}.wav`;
 };
 
-const withWavExtension = (path: string) =>
-  path.toLowerCase().endsWith(".wav") ? path : `${path}.wav`;
+const withWavExtension = withExportWavExtension;
 
 export const HistorySettings = ({
   active,
@@ -401,7 +418,14 @@ const HistoryEntryCard = ({
   const [deleting, setDeleting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [retryConfirm, setRetryConfirm] = useState(idleHistoryInlineConfirm);
+  const [correctionOpen, setCorrectionOpen] = useState(
+    !HISTORY_CORRECTION_COLLAPSED_BY_DEFAULT,
+  );
   const timerRef = useRef<ReturnType<typeof setTimeout>>();
+  const confirmTimerRef = useRef<ReturnType<typeof setTimeout>>();
+  const retryConfirmRef = useRef<HTMLButtonElement>(null);
+  const rowLocked = retrying;
   const finalText = historyFinalText(entry);
   const hasDifferentRaw = entry.transcription_text !== finalText;
   const displayText = finalText || t("settings.history.transcriptionFailed");
@@ -421,7 +445,48 @@ const HistoryEntryCard = ({
       })}
     </time>
   );
-  useEffect(() => () => clearTimeout(timerRef.current), []);
+  useEffect(
+    () => () => {
+      clearTimeout(timerRef.current);
+      clearTimeout(confirmTimerRef.current);
+    },
+    [],
+  );
+
+  const cancelRetryConfirm = (
+    reason: "cancel" | "timeout" | "escape" | "outside" | "expand",
+  ) => {
+    setRetryConfirm(
+      (current) => reduceHistoryInlineConfirm(current, { type: reason }).state,
+    );
+    clearTimeout(confirmTimerRef.current);
+  };
+
+  useEffect(() => {
+    if (retryConfirm.phase !== "confirming") return;
+    confirmTimerRef.current = setTimeout(() => {
+      cancelRetryConfirm("timeout");
+    }, HISTORY_RETRY_CONFIRM_TIMEOUT_MS);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancelRetryConfirm("escape");
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (target && retryConfirmRef.current?.contains(target)) return;
+      cancelRetryConfirm("outside");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      clearTimeout(confirmTimerRef.current);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [retryConfirm.phase]);
+
+  useEffect(() => {
+    if (expanded) cancelRetryConfirm("expand");
+  }, [expanded]);
 
   const copy = async (kind: "final" | "raw") => {
     if (
@@ -470,9 +535,10 @@ const HistoryEntryCard = ({
         ],
       });
       if (!destination) return;
+      const exportedPath = withWavExtension(destination);
       const result = await commands.exportHistoryEntryAudio(
         entry.id,
-        withWavExtension(destination),
+        exportedPath,
       );
       if (result.status !== "ok") {
         toast.error(
@@ -482,7 +548,28 @@ const HistoryEntryCard = ({
         );
         return;
       }
-      toast.success(t("dictation.history.exportSuccess"));
+      toast.success(t("dictation.history.exportSuccess"), {
+        description: exportedFileName(exportedPath),
+        duration: HISTORY_EXPORT_TOAST_DURATION_MS,
+        action: {
+          label: (
+            <span className="inline-flex items-center gap-1">
+              <FolderOpen size={14} aria-hidden="true" />
+              {t("dictation.history.exportShowInFolder")}
+            </span>
+          ),
+          onClick: (event) => {
+            event.preventDefault();
+            void revealExportedRecording(exportedPath, revealItemInDir).then(
+              (revealed) => {
+                if (!revealed) {
+                  toast.error(t("dictation.history.exportRevealFailed"));
+                }
+              },
+            );
+          },
+        },
+      });
     } catch {
       toast.error(t("dictation.history.exportFailed"));
     } finally {
@@ -504,16 +591,27 @@ const HistoryEntryCard = ({
       }
       toast.success(
         t(
-          result.data.engine === "local"
-            ? "dictation.history.retryLocalSuccess"
-            : "dictation.history.retryCloudSuccess",
+          historyRetrySuccessKey(
+            result.data.engine,
+            result.data.cleanup_fallback,
+          ),
         ),
       );
     } catch {
       toast.error(t("dictation.history.retryFailedKeepOriginal"));
     } finally {
       setRetrying(false);
+      setRetryConfirm(
+        (current) =>
+          reduceHistoryInlineConfirm(current, { type: "finished" }).state,
+      );
     }
+  };
+  const onCollapsedRetryClick = () => {
+    if (!audioAvailable || rowLocked) return;
+    const next = reduceHistoryInlineConfirm(retryConfirm, { type: "click" });
+    setRetryConfirm(next.state);
+    if (next.startRetry) void retryRecognition();
   };
 
   return (
@@ -523,7 +621,14 @@ const HistoryEntryCard = ({
     >
       <div className="qs-record-row">
         {expanded && time}
-        {expanded && <p className="qs-record-full">{displayText}</p>}
+        {expanded && (
+          <p
+            className="qs-record-full"
+            style={{ maxHeight: HISTORY_FULL_TEXT_MAX_HEIGHT }}
+          >
+            {displayText}
+          </p>
+        )}
         <button
           type="button"
           className="qs-record-toggle"
@@ -531,6 +636,7 @@ const HistoryEntryCard = ({
           aria-controls={detailsId}
           aria-label={expanded ? t("dictation.history.collapse") : undefined}
           onClick={onToggle}
+          disabled={rowLocked}
         >
           {!expanded && (
             <>
@@ -544,88 +650,68 @@ const HistoryEntryCard = ({
             aria-hidden="true"
           />
         </button>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="qs-copy"
-          aria-label={t(
-            copied === "final"
-              ? "dictation.history.copied"
-              : "dictation.history.copy",
+        <div className="qs-record-actions">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="qs-copy"
+            aria-label={t(
+              copied === "final"
+                ? "dictation.history.copied"
+                : "dictation.history.copy",
+            )}
+            title={t(
+              copied === "final"
+                ? "dictation.history.copied"
+                : "dictation.history.copy",
+            )}
+            onClick={() => copy("final")}
+            disabled={deleting || rowLocked || !finalText.trim()}
+          >
+            {copied === "final" ? (
+              <Check size={13} aria-hidden="true" />
+            ) : (
+              <Copy size={13} aria-hidden="true" />
+            )}
+          </Button>
+          {!expanded && audioAvailable && (
+            <button
+              ref={retryConfirmRef}
+              type="button"
+              className={`qs-retry-quick${
+                retryConfirm.phase === "confirming" ? " qs-retry-confirm" : ""
+              }`}
+              aria-label={t(
+                retryConfirm.phase === "confirming"
+                  ? "dictation.history.retryConfirm"
+                  : "dictation.history.retryQuick",
+              )}
+              title={t(
+                retryConfirm.phase === "confirming"
+                  ? "dictation.history.retryConfirm"
+                  : "dictation.history.retryQuick",
+              )}
+              disabled={deleting || rowLocked}
+              onClick={onCollapsedRetryClick}
+            >
+              <RefreshCw
+                size={13}
+                aria-hidden="true"
+                className={retrying ? "qs-retry-spin" : undefined}
+              />
+              {retryConfirm.phase === "confirming" && (
+                <span>{t("dictation.history.retryConfirm")}</span>
+              )}
+            </button>
           )}
-          title={t(
-            copied === "final"
-              ? "dictation.history.copied"
-              : "dictation.history.copy",
-          )}
-          onClick={() => copy("final")}
-          disabled={deleting || !finalText.trim()}
-        >
-          {copied === "final" ? (
-            <Check size={13} aria-hidden="true" />
-          ) : (
-            <Copy size={13} aria-hidden="true" />
-          )}
-        </Button>
+        </div>
       </div>
       <div
         id={detailsId}
         hidden={!expanded}
         className="qs-record-details space-y-4"
       >
-        {entry.post_process_requested && !entry.post_processed_text && (
-          <p className="text-xs text-text/55">
-            {t("dictation.history.originalUsed")}
-          </p>
-        )}
-        {hasDifferentRaw && (
-          <details className="qs-detail-section">
-            <summary>{t("dictation.history.raw")}</summary>
-            <div className="pt-3 space-y-3">
-              <p className="select-text cursor-text whitespace-pre-wrap break-words text-sm text-text/70">
-                {entry.transcription_text ||
-                  t("settings.history.transcriptionFailed")}
-              </p>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={deleting || !entry.transcription_text.trim()}
-                onClick={() => copy("raw")}
-              >
-                {t(
-                  copied === "raw"
-                    ? "dictation.history.copied"
-                    : "dictation.history.copyRaw",
-                )}
-              </Button>
-            </div>
-          </details>
-        )}
-        {timing && (
-          <details className="qs-detail-section">
-            <summary>{t("dictation.history.timing")}</summary>
-            <div className="pt-3">
-              <DictationTimingDetails timing={timing} />
-            </div>
-          </details>
-        )}
-        {finalText.trim() && (
-          <CorrectionSample
-            historyId={entry.id}
-            draft={draft}
-            onTextChange={onDraftChange}
-            onSubmitted={onSubmitted}
-            onSubmittingChange={onSubmittingChange}
-            onReviewChange={onReviewChange}
-            onReviewRefresh={onReviewRefresh}
-          />
-        )}
-        {!audioAvailable && (
-          <p className="text-xs text-text/55" role="status">
-            {t("dictation.history.audioExpired")}
-          </p>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="qs-record-audio-actions">
           <Button
             variant="secondary"
             size="sm"
@@ -657,7 +743,11 @@ const HistoryEntryCard = ({
             }
             className="flex items-center gap-1.5"
           >
-            <RefreshCw size={13} aria-hidden="true" />
+            <RefreshCw
+              size={13}
+              aria-hidden="true"
+              className={retrying ? "qs-retry-spin" : undefined}
+            />
             {t(
               retrying
                 ? "dictation.history.retrying"
@@ -665,6 +755,69 @@ const HistoryEntryCard = ({
             )}
           </Button>
         </div>
+        {entry.post_process_requested && !entry.post_processed_text && (
+          <p className="text-xs text-text/55">
+            {t("dictation.history.originalUsed")}
+          </p>
+        )}
+        {hasDifferentRaw && (
+          <details className="qs-detail-section">
+            <summary>{t("dictation.history.raw")}</summary>
+            <div className="pt-3 space-y-3">
+              <p className="select-text cursor-text whitespace-pre-wrap break-words text-sm text-text/70">
+                {entry.transcription_text ||
+                  t("settings.history.transcriptionFailed")}
+              </p>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={
+                  deleting || rowLocked || !entry.transcription_text.trim()
+                }
+                onClick={() => copy("raw")}
+              >
+                {t(
+                  copied === "raw"
+                    ? "dictation.history.copied"
+                    : "dictation.history.copyRaw",
+                )}
+              </Button>
+            </div>
+          </details>
+        )}
+        {timing && (
+          <details className="qs-detail-section">
+            <summary>{t("dictation.history.timing")}</summary>
+            <div className="pt-3">
+              <DictationTimingDetails timing={timing} />
+            </div>
+          </details>
+        )}
+        {finalText.trim() && (
+          <details
+            className="qs-detail-section qs-correction-toggle"
+            open={correctionOpen}
+            onToggle={(event) => setCorrectionOpen(event.currentTarget.open)}
+          >
+            <summary>{t("dictation.correction.title")}</summary>
+            <div className="pt-3">
+              <CorrectionSample
+                historyId={entry.id}
+                draft={draft}
+                onTextChange={onDraftChange}
+                onSubmitted={onSubmitted}
+                onSubmittingChange={onSubmittingChange}
+                onReviewChange={onReviewChange}
+                onReviewRefresh={onReviewRefresh}
+              />
+            </div>
+          </details>
+        )}
+        {!audioAvailable && (
+          <p className="text-xs text-text/55" role="status">
+            {t("dictation.history.audioExpired")}
+          </p>
+        )}
         <div className="flex items-center justify-between gap-4 border-t border-mid-gray/15 pt-3">
           <p className="text-xs text-text/45">
             {t("dictation.history.inputAttempt")}
@@ -673,7 +826,7 @@ const HistoryEntryCard = ({
             variant="danger-ghost"
             size="sm"
             onClick={remove}
-            disabled={deleting || audioBusy}
+            disabled={deleting || audioBusy || rowLocked}
             className="flex items-center gap-1.5 shrink-0"
           >
             <Trash2 size={13} aria-hidden="true" />

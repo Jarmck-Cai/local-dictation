@@ -378,6 +378,9 @@ pub(crate) struct CleanupSession {
     config: Result<DictationConfig, &'static str>,
     gateway: Result<crate::cloud_gateway::TextCleanupGateway, &'static str>,
     cloud_ticket: Result<cloud_policy::CloudTicket, &'static str>,
+    /// Live dictation broadcasts `dictation-cleanup-status`. History retry
+    /// keeps cleanup local to the row toast and must not touch the home bar.
+    broadcast_ui_status: bool,
 }
 
 impl CleanupSession {
@@ -386,7 +389,16 @@ impl CleanupSession {
             config: Err("cleanup_session_unavailable"),
             gateway: Err("gateway_cleanup_unavailable"),
             cloud_ticket: Err("cleanup_session_unavailable"),
+            broadcast_ui_status: true,
         }
+    }
+
+    pub(crate) fn broadcasts_ui_status(&self) -> bool {
+        self.broadcast_ui_status
+    }
+
+    pub(crate) fn suppress_ui_status(&mut self) {
+        self.broadcast_ui_status = false;
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -429,6 +441,7 @@ fn capture_session_for(app: &AppHandle, normal_recording: bool) -> CleanupSessio
             config: Err("cleanup_storage_unavailable"),
             gateway: Err("gateway_cleanup_unavailable"),
             cloud_ticket: Err("cleanup_storage_unavailable"),
+            broadcast_ui_status: true,
         };
     };
     let config = load_config(app);
@@ -456,7 +469,15 @@ fn capture_session_for(app: &AppHandle, normal_recording: bool) -> CleanupSessio
         config,
         gateway,
         cloud_ticket,
+        broadcast_ui_status: true,
     }
+}
+
+pub(crate) fn cleanup_status_event_if_broadcast(
+    broadcast: bool,
+    stage: &'static str,
+) -> Option<&'static str> {
+    broadcast.then_some(stage)
 }
 
 #[derive(Clone, Serialize)]
@@ -467,7 +488,28 @@ struct CleanupStatus {
 }
 
 pub(crate) fn emit_status(app: &AppHandle, stage: &'static str, reason: Option<&'static str>) {
+    emit_status_if_broadcast(app, true, stage, reason);
+}
+
+pub(crate) fn emit_status_if_broadcast(
+    app: &AppHandle,
+    broadcast: bool,
+    stage: &'static str,
+    reason: Option<&'static str>,
+) {
+    if cleanup_status_event_if_broadcast(broadcast, stage).is_none() {
+        return;
+    }
     let _ = app.emit("dictation-cleanup-status", CleanupStatus { stage, reason });
+}
+
+fn emit_session_status(
+    app: &AppHandle,
+    session: &CleanupSession,
+    stage: &'static str,
+    reason: Option<&'static str>,
+) {
+    emit_status_if_broadcast(app, session.broadcasts_ui_status(), stage, reason);
 }
 
 pub(crate) struct CleanupOutcome {
@@ -501,13 +543,13 @@ pub(crate) async fn cleanup_with_session(
         Err(reason) => {
             outcome.reason = Some(reason);
             outcome.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-            emit_status(app, "fallback", outcome.reason);
+            emit_session_status(app, session, "fallback", outcome.reason);
             return outcome;
         }
     };
     if config.mode == CleanupMode::Off || raw.trim().is_empty() {
         outcome.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        emit_status(app, "ready", None);
+        emit_session_status(app, session, "ready", None);
         return outcome;
     }
     if config.mode == CleanupMode::Cloud
@@ -522,7 +564,7 @@ pub(crate) async fn cleanup_with_session(
     {
         outcome.reason = Some("short_utterance_fast_path");
         outcome.elapsed_ms = 0;
-        emit_status(app, "ready", None);
+        emit_session_status(app, session, "ready", None);
         return outcome;
     }
     outcome.budget_ms = if config.mode == CleanupMode::Cloud {
@@ -532,19 +574,19 @@ pub(crate) async fn cleanup_with_session(
     };
     if config.mode == CleanupMode::Cloud && !allow_gateway {
         outcome.reason = Some("gateway_cleanup_unavailable");
-        emit_status(app, "fallback", outcome.reason);
+        emit_session_status(app, session, "fallback", outcome.reason);
         return outcome;
     }
-    emit_status(app, "cleaning", None);
+    emit_session_status(app, session, "cleaning", None);
     let result = perform_cleanup(app, session, config, raw, outcome.budget_ms).await;
     match result {
         Ok(text) => {
             outcome.final_text = text;
-            emit_status(app, "ready", None);
+            emit_session_status(app, session, "ready", None);
         }
         Err(reason) => {
             outcome.reason = Some(reason);
-            emit_status(app, "fallback", outcome.reason);
+            emit_session_status(app, session, "fallback", outcome.reason);
         }
     }
     outcome.elapsed_ms = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
@@ -928,6 +970,7 @@ mod tests {
                 }),
                 gateway: Err("cloud_not_requested"),
                 cloud_ticket: Err("cloud_not_requested"),
+                broadcast_ui_status: true,
             },
             handle,
         )
@@ -1125,6 +1168,35 @@ mod tests {
         assert!(!state.gate.is_current(permit));
         drop(state);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn history_retry_cleanup_does_not_broadcast_global_status_while_live_does() {
+        let mut history = CleanupSession::unavailable();
+        history.suppress_ui_status();
+        let live = CleanupSession::unavailable();
+        assert!(!history.broadcasts_ui_status());
+        assert!(live.broadcasts_ui_status());
+
+        let mut history_events = Vec::new();
+        let mut live_events = Vec::new();
+        for stage in ["cleaning", "fallback"] {
+            if let Some(emitted) =
+                cleanup_status_event_if_broadcast(history.broadcasts_ui_status(), stage)
+            {
+                history_events.push(emitted);
+            }
+            if let Some(emitted) =
+                cleanup_status_event_if_broadcast(live.broadcasts_ui_status(), stage)
+            {
+                live_events.push(emitted);
+            }
+        }
+        assert!(
+            history_events.is_empty(),
+            "history retry must not broadcast dictation-cleanup-status"
+        );
+        assert_eq!(live_events, ["cleaning", "fallback"]);
     }
 
     #[cfg(windows)]
