@@ -187,6 +187,7 @@
         "none": "Brak skonfigurowanych skrótów",
         "notFound": "Nie znaleziono skrótu",
         "pressKeys": "Naciśnij klawisze...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Skrót transkrypcji",

@@ -187,6 +187,7 @@
         "none": "Nessuna scorciatoia configurata",
         "notFound": "Scorciatoia non trovata",
         "pressKeys": "Premi i tasti...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Scorciatoia Trascrizione",

@@ -167,6 +167,7 @@
         "none": "कोई शॉर्टकट सेट नहीं है",
         "notFound": "शॉर्टकट नहीं मिला",
         "pressKeys": "बटन दबाएं...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "ट्रांसक्राइब शॉर्टकट",

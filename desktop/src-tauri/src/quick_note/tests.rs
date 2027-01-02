@@ -45,14 +45,14 @@ fn sample_manifest(id: &str) -> QuickNoteManifest {
 }
 
 #[test]
-fn default_quick_note_binding_is_unbound_and_existing_bindings_untouched() {
+fn default_quick_note_binding_is_f9_and_existing_bindings_untouched() {
     let settings = get_default_settings();
     let quick = settings
         .bindings
         .get("quick_note")
         .expect("quick_note binding");
-    assert_eq!(quick.current_binding, "");
-    assert_eq!(quick.default_binding, "");
+    assert_eq!(quick.current_binding, "f9");
+    assert_eq!(quick.default_binding, "f9");
     assert_eq!(settings.bindings["transcribe"].current_binding, {
         #[cfg(target_os = "macos")]
         {
@@ -80,7 +80,7 @@ fn default_quick_note_binding_is_unbound_and_existing_bindings_untouched() {
 }
 
 #[test]
-fn upgrade_merge_adds_unbound_quick_note_without_changing_custom_keys() {
+fn upgrade_merge_adds_f9_quick_note_without_changing_custom_keys() {
     let mut stored = std::collections::HashMap::from([(
         "transcribe".into(),
         crate::settings::ShortcutBinding {
@@ -93,6 +93,41 @@ fn upgrade_merge_adds_unbound_quick_note_without_changing_custom_keys() {
     )]);
     crate::settings::merge_missing_bindings_for_test(&mut stored);
     assert_eq!(stored["transcribe"].current_binding, "f13");
+    assert_eq!(stored["quick_note"].current_binding, "f9");
+    assert_eq!(stored["quick_note"].default_binding, "f9");
+}
+
+#[test]
+fn migrate_empty_quick_note_default_to_f9_without_overwriting_custom_keys() {
+    let mut stored = std::collections::HashMap::from([(
+        "quick_note".into(),
+        crate::settings::ShortcutBinding {
+            id: "quick_note".into(),
+            name: "Quick Note".into(),
+            description: String::new(),
+            default_binding: String::new(),
+            current_binding: String::new(),
+        },
+    )]);
+    assert!(crate::settings::migrate_quick_note_bindings_for_test(
+        &mut stored
+    ));
+    assert_eq!(stored["quick_note"].default_binding, "f9");
+    assert_eq!(stored["quick_note"].current_binding, "f9");
+
+    stored.get_mut("quick_note").unwrap().current_binding = "f10".into();
+    stored.get_mut("quick_note").unwrap().default_binding = String::new();
+    assert!(crate::settings::migrate_quick_note_bindings_for_test(
+        &mut stored
+    ));
+    assert_eq!(stored["quick_note"].default_binding, "f9");
+    assert_eq!(stored["quick_note"].current_binding, "f10");
+
+    stored.get_mut("quick_note").unwrap().default_binding = "f9".into();
+    stored.get_mut("quick_note").unwrap().current_binding = String::new();
+    assert!(!crate::settings::migrate_quick_note_bindings_for_test(
+        &mut stored
+    ));
     assert_eq!(stored["quick_note"].current_binding, "");
 }
 

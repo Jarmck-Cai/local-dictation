@@ -187,6 +187,7 @@
         "none": "Kısayol yapılandırılmadı",
         "notFound": "Kısayol bulunamadı",
         "pressKeys": "Tuşlara basın...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Transkripsiyon Kısayolu",

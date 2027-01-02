@@ -13,6 +13,7 @@ mod handler;
 pub mod handy_keys;
 mod registration_lifecycle;
 pub mod tauri_impl;
+mod win_recording_poll;
 
 use log::{debug, error, info, warn};
 use serde::Serialize;
@@ -179,7 +180,7 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
-    // Quick Note is unbound by default; clearing it disables the global hotkey.
+    // Quick Note defaults to F9; clearing it disables the global hotkey.
     // Every other shortcut still requires a value.
     if binding.trim().is_empty() && id != "quick_note" {
         return Err("Binding cannot be empty".to_string());

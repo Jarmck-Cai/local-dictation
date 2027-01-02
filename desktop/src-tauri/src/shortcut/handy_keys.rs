@@ -5,42 +5,57 @@
 //!
 //! ## Architecture
 //!
-//! The implementation uses a dedicated manager thread that owns the `HotkeyManager`:
+//! The implementation uses a dedicated manager thread that owns a single
+//! `KeyboardListener` (the same blocking listener `HotkeyManager` uses):
 //!
 //! ```text
 //! ┌─────────────────┐     commands      ┌──────────────────────┐
 //! │   Main Thread   │ ───────────────▶ │   Manager Thread     │
 //! │                 │   (via channel)   │                      │
-//! │ - register()    │                   │ - owns HotkeyManager │
-//! │ - unregister()  │                   │ - polls for events   │
-//! └─────────────────┘                   │ - dispatches actions │
+//! │ - register()    │                   │ - owns listener      │
+//! │ - unregister()  │                   │ - matches hotkeys    │
+//! └─────────────────┘                   │ - recording emit     │
 //!                                       └──────────────────────┘
 //! ```
 //!
-//! This design ensures thread-safety since `HotkeyManager` is only accessed
+//! This design ensures thread-safety since the listener is only accessed
 //! from a single thread. Commands (register/unregister) are sent via an mpsc
 //! channel and responses are synchronously awaited.
 //!
 //! ## Recording Mode
 //!
-//! For UI key capture, a separate `KeyboardListener` is created on-demand and
-//! polled from a dedicated recording thread. Events are emitted to the frontend
-//! via Tauri's event system.
+//! Recording reuses the same listener on non-Windows platforms. While recording,
+//! raw `KeyEvent`s are converted to `FrontendKeyEvent` and emitted as
+//! `handy-keys-event`. A second `KeyboardListener` is never created.
+//!
+//! On Windows, `WH_KEYBOARD_LL` delivers no events while this app's window is
+//! focused, so recording samples physical keys with `GetAsyncKeyState` instead.
+//! Listener events are drained and discarded during that window to avoid
+//! duplicates.
 
-use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
-use log::{debug, error, info};
+use handy_keys::{BlockingHotkeys, Hotkey, KeyEvent, KeyboardListener};
+use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::settings::{self, get_settings, ShortcutBinding};
 
 use super::handler::handle_shortcut_event;
+#[cfg(target_os = "windows")]
+use super::win_recording_poll::RecordingPoller;
+
+const EVENT_POLL_TIMEOUT: Duration = Duration::from_millis(10);
+#[cfg(target_os = "windows")]
+const RECORDING_POLL_INTERVAL: Duration = Duration::from_millis(15);
+#[cfg(target_os = "windows")]
+const LISTENER_DRAIN_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// Commands that can be sent to the hotkey manager thread
 enum ManagerCommand {
@@ -56,20 +71,116 @@ enum ManagerCommand {
     Shutdown,
 }
 
+#[derive(Clone)]
+struct RegisteredBinding {
+    hotkey: Hotkey,
+    hotkey_string: String,
+}
+
+/// Hotkey matcher that mirrors `handy_keys::HotkeyManager` press/release rules.
+struct HotkeyMatcher {
+    bindings: HashMap<String, RegisteredBinding>,
+    pressed: HashSet<String>,
+}
+
+impl HotkeyMatcher {
+    fn new() -> Self {
+        Self {
+            bindings: HashMap::new(),
+            pressed: HashSet::new(),
+        }
+    }
+
+    fn register(
+        &mut self,
+        binding_id: &str,
+        hotkey: Hotkey,
+        hotkey_string: String,
+    ) -> Result<(), String> {
+        for existing in self.bindings.values() {
+            if existing.hotkey == hotkey {
+                return Err(format!(
+                    "Failed to register hotkey: Hotkey already registered: {}",
+                    hotkey
+                ));
+            }
+        }
+        self.bindings.insert(
+            binding_id.to_string(),
+            RegisteredBinding {
+                hotkey,
+                hotkey_string,
+            },
+        );
+        Ok(())
+    }
+
+    fn unregister(&mut self, binding_id: &str) -> Option<Hotkey> {
+        self.pressed.remove(binding_id);
+        self.bindings
+            .remove(binding_id)
+            .map(|binding| binding.hotkey)
+    }
+
+    fn process_event(&mut self, event: &KeyEvent) -> Vec<(String, String, bool)> {
+        let mut results = Vec::new();
+
+        if event.is_key_down {
+            let to_press: Vec<String> = self
+                .bindings
+                .iter()
+                .filter(|(id, binding)| {
+                    binding.hotkey.modifiers.matches(event.modifiers)
+                        && binding.hotkey.key == event.key
+                        && !self.pressed.contains(*id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            for id in to_press {
+                if let Some(binding) = self.bindings.get(&id) {
+                    self.pressed.insert(id.clone());
+                    results.push((id, binding.hotkey_string.clone(), true));
+                }
+            }
+        } else {
+            let to_release: Vec<String> = self
+                .bindings
+                .iter()
+                .filter(|(id, binding)| {
+                    self.pressed.contains(*id)
+                        && ((event.key.is_some() && binding.hotkey.key == event.key)
+                            || (event.key.is_none()
+                                && !binding.hotkey.modifiers.matches(event.modifiers)))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+
+            for id in to_release {
+                if let Some(binding) = self.bindings.get(&id) {
+                    self.pressed.remove(&id);
+                    results.push((id, binding.hotkey_string.clone(), false));
+                }
+            }
+        }
+
+        results
+    }
+}
+
 /// State for the handy-keys shortcut manager
 pub struct HandyKeysState {
     /// Channel to send commands to the manager thread (wrapped in Mutex for Sync)
     command_sender: Mutex<Sender<ManagerCommand>>,
     /// Handle to the manager thread (wrapped in Mutex for Sync, allows proper join on drop)
     thread_handle: Mutex<Option<JoinHandle<()>>>,
-    /// Recording listener for UI key capture (only active during recording)
-    recording_listener: Mutex<Option<KeyboardListener>>,
     /// Flag indicating if we're in recording mode
-    is_recording: AtomicBool,
+    is_recording: Arc<AtomicBool>,
     /// The binding ID being recorded (if any)
     recording_binding_id: Mutex<Option<String>>,
-    /// Flag to stop recording loop
-    recording_running: Arc<AtomicBool>,
+    /// Keys already held when Windows recording starts; ignored until released.
+    #[cfg(target_os = "windows")]
+    recording_held_snapshot: Arc<Mutex<Option<Vec<u16>>>>,
 }
 
 /// Key event sent to frontend during recording mode
@@ -85,96 +196,156 @@ pub struct FrontendKeyEvent {
     pub hotkey_string: String,
 }
 
+fn frontend_event_from_key(key_event: &KeyEvent) -> FrontendKeyEvent {
+    FrontendKeyEvent {
+        modifiers: modifiers_to_strings(key_event.modifiers),
+        key: key_event.key.map(|k| k.to_string().to_lowercase()),
+        is_key_down: key_event.is_key_down,
+        hotkey_string: key_event
+            .as_hotkey()
+            .map(|h| h.to_handy_string())
+            .unwrap_or_default(),
+    }
+}
+
 impl HandyKeysState {
     /// Create a new HandyKeysState
     pub fn new(app: AppHandle) -> Result<Self, String> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ManagerCommand>();
+        let is_recording = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "windows")]
+        let recording_held_snapshot = Arc::new(Mutex::new(None));
 
         // Start the manager thread
         let app_clone = app.clone();
+        let recording_flag = Arc::clone(&is_recording);
+        #[cfg(target_os = "windows")]
+        let snapshot_flag = Arc::clone(&recording_held_snapshot);
         let thread_handle = thread::spawn(move || {
-            Self::manager_thread(cmd_rx, app_clone);
+            Self::manager_thread(
+                cmd_rx,
+                app_clone,
+                recording_flag,
+                #[cfg(target_os = "windows")]
+                snapshot_flag,
+            );
         });
 
         Ok(Self {
             command_sender: Mutex::new(cmd_tx),
             thread_handle: Mutex::new(Some(thread_handle)),
-            recording_listener: Mutex::new(None),
-            is_recording: AtomicBool::new(false),
+            is_recording,
             recording_binding_id: Mutex::new(None),
-            recording_running: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            recording_held_snapshot,
         })
     }
 
-    /// The main manager thread - owns the HotkeyManager and processes commands
-    fn manager_thread(cmd_rx: Receiver<ManagerCommand>, app: AppHandle) {
+    /// The main manager thread - owns the KeyboardListener and processes commands
+    fn manager_thread(
+        cmd_rx: Receiver<ManagerCommand>,
+        app: AppHandle,
+        is_recording: Arc<AtomicBool>,
+        #[cfg(target_os = "windows")] recording_held_snapshot: Arc<Mutex<Option<Vec<u16>>>>,
+    ) {
         info!("handy-keys manager thread started");
 
-        // Create the HotkeyManager in this thread
-        let manager = match HotkeyManager::new_with_blocking() {
-            Ok(m) => m,
+        let blocking_hotkeys: BlockingHotkeys = Arc::new(Mutex::new(HashSet::new()));
+        let listener = match KeyboardListener::new_with_blocking(blocking_hotkeys.clone()) {
+            Ok(listener) => listener,
             Err(e) => {
-                error!("Failed to create HotkeyManager: {}", e);
+                error!("Failed to create keyboard listener: {}", e);
                 return;
             }
         };
 
-        // Maps binding IDs to HotkeyIds and hotkey strings
-        let mut binding_to_hotkey: HashMap<String, HotkeyId> = HashMap::new();
-        let mut hotkey_to_binding: HashMap<HotkeyId, (String, String)> = HashMap::new(); // (binding_id, hotkey_string)
+        let mut matcher = HotkeyMatcher::new();
+        #[cfg(target_os = "windows")]
+        let mut win_poller = RecordingPoller::new();
+        #[cfg(target_os = "windows")]
+        let mut was_recording = false;
 
         loop {
-            // Check for hotkey events (non-blocking)
-            while let Some(event) = manager.try_recv() {
-                if let Some((binding_id, hotkey_string)) = hotkey_to_binding.get(&event.id) {
-                    debug!(
-                        "handy-keys event: binding={}, hotkey={}, state={:?}",
-                        binding_id, hotkey_string, event.state
-                    );
-                    let is_pressed = event.state == HotkeyState::Pressed;
-                    handle_shortcut_event(&app, binding_id, hotkey_string, is_pressed);
+            let mut shutdown = false;
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => {
+                        if Self::handle_command(cmd, &mut matcher, &blocking_hotkeys) {
+                            info!("handy-keys manager thread shutting down");
+                            shutdown = true;
+                            break;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        info!("Command channel disconnected, shutting down");
+                        shutdown = true;
+                        break;
+                    }
+                }
+            }
+            if shutdown {
+                break;
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                let recording = is_recording.load(Ordering::SeqCst);
+                if recording {
+                    if !was_recording {
+                        let snapshot = recording_held_snapshot
+                            .lock()
+                            .ok()
+                            .and_then(|mut held| held.take())
+                            .unwrap_or_else(|| {
+                                super::win_recording_poll::sample_held_vks()
+                                    .into_iter()
+                                    .collect()
+                            });
+                        win_poller.begin_recording(snapshot);
+                        was_recording = true;
+                    }
+
+                    if drain_listener(&listener).is_err() {
+                        break;
+                    }
+
+                    let held = super::win_recording_poll::sample_held_vks();
+                    for key_event in win_poller.apply_sample(&held) {
+                        emit_recording_event(&app, &key_event, true);
+                    }
+                    thread::sleep(RECORDING_POLL_INTERVAL);
+                    continue;
+                }
+                if was_recording {
+                    win_poller.reset();
+                    was_recording = false;
+                    if drain_listener(&listener).is_err() {
+                        break;
+                    }
                 }
             }
 
-            // Check for commands (non-blocking with timeout)
-            match cmd_rx.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(cmd) => match cmd {
-                    ManagerCommand::Register {
-                        binding_id,
-                        hotkey_string,
-                        response,
-                    } => {
-                        let result = Self::do_register(
-                            &manager,
-                            &mut binding_to_hotkey,
-                            &mut hotkey_to_binding,
-                            &binding_id,
-                            &hotkey_string,
-                        );
-                        let _ = response.send(result);
+            match listener.recv_timeout(EVENT_POLL_TIMEOUT) {
+                Ok(key_event) => {
+                    if is_recording.load(Ordering::SeqCst) {
+                        emit_recording_event(&app, &key_event, false);
+                    } else {
+                        let matches = matcher.process_event(&key_event);
+                        for (binding_id, hotkey_string, is_pressed) in matches {
+                            debug!(
+                                "handy-keys event: binding={}, hotkey={}, state={}",
+                                binding_id,
+                                hotkey_string,
+                                if is_pressed { "Pressed" } else { "Released" }
+                            );
+                            handle_shortcut_event(&app, &binding_id, &hotkey_string, is_pressed);
+                        }
                     }
-                    ManagerCommand::Unregister {
-                        binding_id,
-                        response,
-                    } => {
-                        let result = Self::do_unregister(
-                            &manager,
-                            &mut binding_to_hotkey,
-                            &mut hotkey_to_binding,
-                            &binding_id,
-                        );
-                        let _ = response.send(result);
-                    }
-                    ManagerCommand::Shutdown => {
-                        info!("handy-keys manager thread shutting down");
-                        break;
-                    }
-                },
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // No command, continue
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    info!("Command channel disconnected, shutting down");
+                Err(handy_keys::Error::Timeout) => {}
+                Err(e) => {
+                    warn!("handy-keys keyboard listener stopped: {}", e);
                     break;
                 }
             }
@@ -183,11 +354,39 @@ impl HandyKeysState {
         info!("handy-keys manager thread stopped");
     }
 
+    /// Returns true when the manager thread should exit.
+    fn handle_command(
+        cmd: ManagerCommand,
+        matcher: &mut HotkeyMatcher,
+        blocking_hotkeys: &BlockingHotkeys,
+    ) -> bool {
+        match cmd {
+            ManagerCommand::Register {
+                binding_id,
+                hotkey_string,
+                response,
+            } => {
+                let result =
+                    Self::do_register(matcher, blocking_hotkeys, &binding_id, &hotkey_string);
+                let _ = response.send(result);
+                false
+            }
+            ManagerCommand::Unregister {
+                binding_id,
+                response,
+            } => {
+                let result = Self::do_unregister(matcher, blocking_hotkeys, &binding_id);
+                let _ = response.send(result);
+                false
+            }
+            ManagerCommand::Shutdown => true,
+        }
+    }
+
     /// Register a hotkey
     fn do_register(
-        manager: &HotkeyManager,
-        binding_to_hotkey: &mut HashMap<String, HotkeyId>,
-        hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
+        matcher: &mut HotkeyMatcher,
+        blocking_hotkeys: &BlockingHotkeys,
         binding_id: &str,
         hotkey_string: &str,
     ) -> Result<(), String> {
@@ -195,12 +394,11 @@ impl HandyKeysState {
             .parse()
             .map_err(|e| format!("Failed to parse hotkey '{}': {}", hotkey_string, e))?;
 
-        let id = manager
-            .register(hotkey)
-            .map_err(|e| format!("Failed to register hotkey: {}", e))?;
+        matcher.register(binding_id, hotkey, hotkey_string.to_string())?;
 
-        binding_to_hotkey.insert(binding_id.to_string(), id);
-        hotkey_to_binding.insert(id, (binding_id.to_string(), hotkey_string.to_string()));
+        if let Ok(mut blocking) = blocking_hotkeys.lock() {
+            blocking.insert(hotkey);
+        }
 
         debug!(
             "Registered handy-keys shortcut: {} -> {:?}",
@@ -211,17 +409,14 @@ impl HandyKeysState {
 
     /// Unregister a hotkey
     fn do_unregister(
-        manager: &HotkeyManager,
-        binding_to_hotkey: &mut HashMap<String, HotkeyId>,
-        hotkey_to_binding: &mut HashMap<HotkeyId, (String, String)>,
+        matcher: &mut HotkeyMatcher,
+        blocking_hotkeys: &BlockingHotkeys,
         binding_id: &str,
     ) -> Result<(), String> {
-        if let Some(id) = binding_to_hotkey.get(binding_id).copied() {
-            manager
-                .unregister(id)
-                .map_err(|e| format!("Failed to unregister hotkey: {}", e))?;
-            binding_to_hotkey.remove(binding_id);
-            hotkey_to_binding.remove(&id);
+        if let Some(hotkey) = matcher.unregister(binding_id) {
+            if let Ok(mut blocking) = blocking_hotkeys.lock() {
+                blocking.remove(&hotkey);
+            }
             debug!("Unregistered handy-keys shortcut: {}", binding_id);
         }
         Ok(())
@@ -261,22 +456,11 @@ impl HandyKeysState {
     }
 
     /// Start recording mode for a specific binding
-    pub fn start_recording(&self, app: &AppHandle, binding_id: String) -> Result<(), String> {
+    pub fn start_recording(&self, _app: &AppHandle, binding_id: String) -> Result<(), String> {
         if self.is_recording.load(Ordering::SeqCst) {
             return Err("Already recording".into());
         }
 
-        // Create a new keyboard listener for recording
-        let listener = KeyboardListener::new()
-            .map_err(|e| format!("Failed to create keyboard listener: {}", e))?;
-
-        {
-            let mut recording = self
-                .recording_listener
-                .lock()
-                .map_err(|_| "Failed to lock recording_listener")?;
-            *recording = Some(listener);
-        }
         {
             let mut binding = self
                 .recording_binding_id
@@ -285,68 +469,25 @@ impl HandyKeysState {
             *binding = Some(binding_id);
         }
 
-        self.is_recording.store(true, Ordering::SeqCst);
-        self.recording_running.store(true, Ordering::SeqCst);
-
-        // Start a thread to emit key events to the frontend
-        let app_clone = app.clone();
-        let recording_running = Arc::clone(&self.recording_running);
-        thread::spawn(move || {
-            Self::recording_loop(app_clone, recording_running);
-        });
-
-        debug!("Started handy-keys recording mode");
-        Ok(())
-    }
-
-    /// Recording loop - emits key events to frontend during recording
-    fn recording_loop(app: AppHandle, running: Arc<AtomicBool>) {
-        while running.load(Ordering::SeqCst) {
-            let event = {
-                let state = match app.try_state::<HandyKeysState>() {
-                    Some(s) => s,
-                    None => break,
-                };
-                let listener = state.recording_listener.lock().ok();
-                listener.as_ref().and_then(|l| l.as_ref()?.try_recv())
-            };
-
-            if let Some(key_event) = event {
-                // Convert to frontend-friendly format
-                let frontend_event = FrontendKeyEvent {
-                    modifiers: modifiers_to_strings(key_event.modifiers),
-                    key: key_event.key.map(|k| k.to_string().to_lowercase()),
-                    is_key_down: key_event.is_key_down,
-                    hotkey_string: key_event
-                        .as_hotkey()
-                        .map(|h| h.to_handy_string())
-                        .unwrap_or_default(),
-                };
-
-                // Emit to frontend
-                if let Err(e) = app.emit("handy-keys-event", &frontend_event) {
-                    error!("Failed to emit key event: {}", e);
-                }
-            } else {
-                thread::sleep(std::time::Duration::from_millis(10));
+        #[cfg(target_os = "windows")]
+        {
+            let held: Vec<u16> = super::win_recording_poll::sample_held_vks()
+                .into_iter()
+                .collect();
+            if let Ok(mut snapshot) = self.recording_held_snapshot.lock() {
+                *snapshot = Some(held);
             }
         }
 
-        debug!("Recording loop ended");
+        self.is_recording.store(true, Ordering::SeqCst);
+        debug!("Started handy-keys recording mode");
+        Ok(())
     }
 
     /// Stop recording mode
     pub fn stop_recording(&self) -> Result<(), String> {
         self.is_recording.store(false, Ordering::SeqCst);
-        self.recording_running.store(false, Ordering::SeqCst);
 
-        {
-            let mut recording = self
-                .recording_listener
-                .lock()
-                .map_err(|_| "Failed to lock recording_listener")?;
-            *recording = None;
-        }
         {
             let mut binding = self
                 .recording_binding_id
@@ -362,8 +503,6 @@ impl HandyKeysState {
 
 impl Drop for HandyKeysState {
     fn drop(&mut self) {
-        // Signal recording to stop
-        self.recording_running.store(false, Ordering::SeqCst);
         self.is_recording.store(false, Ordering::SeqCst);
 
         // Send shutdown command
@@ -380,23 +519,60 @@ impl Drop for HandyKeysState {
     }
 }
 
-/// Convert handy-keys Modifiers to a list of strings
+fn emit_recording_event(app: &AppHandle, key_event: &KeyEvent, win_poll: bool) {
+    let frontend_event = frontend_event_from_key(key_event);
+    if win_poll {
+        debug!(
+            "handy-keys recording event (win-poll): down={} hotkey_len={} modifiers_len={}",
+            frontend_event.is_key_down,
+            frontend_event.hotkey_string.len(),
+            frontend_event.modifiers.len()
+        );
+    } else {
+        debug!(
+            "handy-keys recording event: down={} hotkey_len={}",
+            frontend_event.is_key_down,
+            frontend_event.hotkey_string.len()
+        );
+    }
+    if let Err(e) = app.emit("handy-keys-event", &frontend_event) {
+        error!("Failed to emit key event: {}", e);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn drain_listener(listener: &KeyboardListener) -> Result<(), ()> {
+    loop {
+        match listener.recv_timeout(LISTENER_DRAIN_TIMEOUT) {
+            Ok(_) => {}
+            Err(handy_keys::Error::Timeout) => return Ok(()),
+            Err(e) => {
+                warn!("handy-keys keyboard listener stopped: {}", e);
+                return Err(());
+            }
+        }
+    }
+}
+
+/// Convert handy-keys Modifiers to a list of strings.
+/// Compound flags such as `CMD` require both sides with `contains`; use
+/// `intersects` so a single Left Win or Left Alt still yields a non-empty list.
 fn modifiers_to_strings(modifiers: handy_keys::Modifiers) -> Vec<String> {
     let mut result = Vec::new();
 
-    if modifiers.contains(handy_keys::Modifiers::CTRL) {
+    if modifiers.intersects(handy_keys::Modifiers::CTRL) {
         result.push("ctrl".to_string());
     }
-    if modifiers.contains(handy_keys::Modifiers::OPT) {
+    if modifiers.intersects(handy_keys::Modifiers::OPT) {
         #[cfg(target_os = "macos")]
         result.push("option".to_string());
         #[cfg(not(target_os = "macos"))]
         result.push("alt".to_string());
     }
-    if modifiers.contains(handy_keys::Modifiers::SHIFT) {
+    if modifiers.intersects(handy_keys::Modifiers::SHIFT) {
         result.push("shift".to_string());
     }
-    if modifiers.contains(handy_keys::Modifiers::CMD) {
+    if modifiers.intersects(handy_keys::Modifiers::CMD) {
         #[cfg(target_os = "macos")]
         result.push("command".to_string());
         #[cfg(not(target_os = "macos"))]
@@ -534,4 +710,213 @@ pub fn stop_handy_keys_recording(app: AppHandle) -> Result<(), String> {
     let result = state.stop_recording();
     super::resume_all_shortcuts(&app);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use handy_keys::{Key, Modifiers};
+
+    fn make_key_event(modifiers: Modifiers, key: Option<Key>, is_key_down: bool) -> KeyEvent {
+        KeyEvent {
+            modifiers,
+            key,
+            is_key_down,
+            changed_modifier: None,
+        }
+    }
+
+    fn make_modifier_event(
+        modifiers: Modifiers,
+        is_key_down: bool,
+        changed: Modifiers,
+    ) -> KeyEvent {
+        KeyEvent {
+            modifiers,
+            key: None,
+            is_key_down,
+            changed_modifier: Some(changed),
+        }
+    }
+
+    fn register(matcher: &mut HotkeyMatcher, id: &str, spec: &str) {
+        let hotkey: Hotkey = spec.parse().unwrap();
+        matcher
+            .register(id, hotkey, spec.to_string())
+            .expect("register");
+    }
+
+    #[test]
+    fn key_only_hotkey_press_and_release() {
+        let mut matcher = HotkeyMatcher::new();
+        register(&mut matcher, "transcribe", "f8");
+
+        let pressed =
+            matcher.process_event(&make_key_event(Modifiers::empty(), Some(Key::F8), true));
+        assert_eq!(pressed, vec![("transcribe".into(), "f8".into(), true)]);
+
+        let released =
+            matcher.process_event(&make_key_event(Modifiers::empty(), Some(Key::F8), false));
+        assert_eq!(released, vec![("transcribe".into(), "f8".into(), false)]);
+    }
+
+    #[test]
+    fn no_duplicate_press_events() {
+        let mut matcher = HotkeyMatcher::new();
+        register(&mut matcher, "transcribe", "f8");
+
+        let event = make_key_event(Modifiers::empty(), Some(Key::F8), true);
+        assert_eq!(matcher.process_event(&event).len(), 1);
+        assert_eq!(matcher.process_event(&event).len(), 0);
+    }
+
+    #[test]
+    fn modifier_only_hotkey_matches_left_alt_left_super() {
+        let mut matcher = HotkeyMatcher::new();
+        register(&mut matcher, "transcribe", "alt_left+super_left");
+
+        let pressed = matcher.process_event(&make_modifier_event(
+            Modifiers::OPT_LEFT | Modifiers::CMD_LEFT,
+            true,
+            Modifiers::CMD_LEFT,
+        ));
+        assert_eq!(
+            pressed,
+            vec![("transcribe".into(), "alt_left+super_left".into(), true)]
+        );
+
+        let released = matcher.process_event(&make_modifier_event(
+            Modifiers::OPT_LEFT,
+            false,
+            Modifiers::CMD_LEFT,
+        ));
+        assert_eq!(
+            released,
+            vec![("transcribe".into(), "alt_left+super_left".into(), false)]
+        );
+    }
+
+    #[test]
+    fn modifier_only_hotkey_not_released_by_unrelated_modifier() {
+        let mut matcher = HotkeyMatcher::new();
+        register(&mut matcher, "transcribe", "super_left");
+
+        matcher.process_event(&make_modifier_event(
+            Modifiers::CMD_LEFT,
+            true,
+            Modifiers::CMD_LEFT,
+        ));
+        let extra = matcher.process_event(&make_modifier_event(
+            Modifiers::CMD_LEFT | Modifiers::SHIFT_LEFT,
+            true,
+            Modifiers::SHIFT_LEFT,
+        ));
+        assert!(extra.is_empty());
+        let unrelated_release = matcher.process_event(&make_modifier_event(
+            Modifiers::CMD_LEFT,
+            false,
+            Modifiers::SHIFT_LEFT,
+        ));
+        assert!(unrelated_release.is_empty());
+        assert!(matcher.pressed.contains("transcribe"));
+    }
+
+    #[test]
+    fn keyed_hotkey_releases_when_modifier_goes_up() {
+        let mut matcher = HotkeyMatcher::new();
+        register(&mut matcher, "copy", "ctrl+shift+f8");
+
+        matcher.process_event(&make_key_event(
+            Modifiers::CTRL_LEFT | Modifiers::SHIFT_LEFT,
+            Some(Key::F8),
+            true,
+        ));
+        let released = matcher.process_event(&make_modifier_event(
+            Modifiers::SHIFT_LEFT,
+            false,
+            Modifiers::CTRL_LEFT,
+        ));
+        assert_eq!(
+            released,
+            vec![("copy".into(), "ctrl+shift+f8".into(), false)]
+        );
+    }
+
+    #[test]
+    fn recording_frontend_event_keeps_hotkey_string() {
+        let event = make_key_event(Modifiers::empty(), Some(Key::F9), true);
+        let frontend = frontend_event_from_key(&event);
+        assert!(frontend.is_key_down);
+        assert_eq!(frontend.key.as_deref(), Some("f9"));
+        assert_eq!(frontend.hotkey_string, "f9");
+    }
+
+    #[test]
+    fn recording_frontend_event_supports_modifier_only() {
+        let event = make_modifier_event(
+            Modifiers::OPT_LEFT | Modifiers::CMD_LEFT,
+            true,
+            Modifiers::CMD_LEFT,
+        );
+        let frontend = frontend_event_from_key(&event);
+        assert!(frontend.is_key_down);
+        assert!(frontend.key.is_none());
+        assert!(!frontend.hotkey_string.is_empty());
+    }
+
+    #[test]
+    fn modifiers_to_strings_reports_single_side_modifiers() {
+        let left_win = modifiers_to_strings(Modifiers::CMD_LEFT);
+        assert!(!left_win.is_empty());
+        let left_alt = modifiers_to_strings(Modifiers::OPT_LEFT);
+        assert!(!left_alt.is_empty());
+        let both = modifiers_to_strings(Modifiers::CMD_LEFT | Modifiers::OPT_LEFT);
+        assert_eq!(both.len(), 2);
+        assert!(modifiers_to_strings(Modifiers::empty()).is_empty());
+    }
+
+    #[test]
+    fn win_poll_left_win_left_alt_frontend_commit_sequence() {
+        use super::super::win_recording_poll::{down_set, RecordingPoller, VK_LMENU, VK_LWIN};
+
+        let mut poller = RecordingPoller::new();
+        poller.begin_recording([]);
+
+        let win_down = frontend_event_from_key(&poller.apply_sample(&down_set(&[VK_LWIN]))[0]);
+        assert!(!win_down.modifiers.is_empty());
+        assert_eq!(win_down.hotkey_string, "super_left");
+
+        let alt_down =
+            frontend_event_from_key(&poller.apply_sample(&down_set(&[VK_LWIN, VK_LMENU]))[0]);
+        assert_eq!(alt_down.modifiers.len(), 2);
+        assert_eq!(alt_down.hotkey_string, "alt_left+super_left");
+        let committed = alt_down.hotkey_string.clone();
+
+        let alt_up = frontend_event_from_key(&poller.apply_sample(&down_set(&[VK_LWIN]))[0]);
+        assert!(!alt_up.is_key_down);
+        assert!(alt_up.key.is_none());
+        assert!(
+            !alt_up.modifiers.is_empty(),
+            "releasing Left Alt while Left Win is held must not look like all modifiers up"
+        );
+
+        let win_up = frontend_event_from_key(&poller.apply_sample(&down_set(&[]))[0]);
+        assert!(!win_up.is_key_down);
+        assert!(win_up.key.is_none());
+        assert!(win_up.modifiers.is_empty());
+        assert_eq!(committed, "alt_left+super_left");
+        committed.parse::<Hotkey>().expect("saved combo parses");
+    }
+
+    #[test]
+    fn unregister_clears_pressed_state() {
+        let mut matcher = HotkeyMatcher::new();
+        register(&mut matcher, "transcribe", "f8");
+        matcher.process_event(&make_key_event(Modifiers::empty(), Some(Key::F8), true));
+        matcher.unregister("transcribe");
+        assert!(!matcher.pressed.contains("transcribe"));
+        let released =
+            matcher.process_event(&make_key_event(Modifiers::empty(), Some(Key::F8), false));
+        assert!(released.is_empty());
+    }
 }
