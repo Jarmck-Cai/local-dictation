@@ -40,7 +40,7 @@ sync_end = OVERLAY.index("    let Some(state) = state else", sync_start)
 sync = OVERLAY[sync_start:sync_end].replace(
     "fn sync_overlay_on_main(app_handle: &AppHandle) {",
     "fn sync_overlay_on_main(app_handle: &AppHandle) -> Rendered {",
-) + "    Rendered { state, update }\n}\n"
+).replace("        return;\n", "        return Rendered { state: Some(\"quick_note\"), update: suppressed_update() };\n", 1) + "    Rendered { state, update }\n}\n"
 snapshot_start = OVERLAY.index("struct OverlayUpdate {")
 snapshot_end = OVERLAY.index("\n}", snapshot_start) + 2
 snapshot = OVERLAY[snapshot_start:snapshot_end]
@@ -62,7 +62,10 @@ mod overlay_notice;
 #[path = "DELIVERY_PATH"]
 mod paste_delivery;
 use overlay_notice::OverlayNotice;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static OVERLAY_NOTICE: Mutex<OverlayNotice> = Mutex::new(OverlayNotice::new());
+static QUICK_NOTE_OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUICK_NOTE_OVERLAY_GEN: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayStyle { None, Minimal, Live }
 #[derive(Clone, Copy)]
@@ -85,6 +88,10 @@ mod utils { pub use crate::show_streaming_overlay; }
 fn queue_overlay_update(_app: &AppHandle) {}
 SNAPSHOT
 struct Rendered { state: Option<&'static str>, update: OverlayUpdate }
+fn suppressed_update() -> OverlayUpdate {
+    OverlayUpdate { state: "quick_note", failures: 0, failure_generation: 0, capture_generation: 0,
+        capture_ready: false, paste_error_code: "failed", clipboard_copied: false }
+}
 WRAPPERS
 SYNC
 fn capture_entry(app: &AppHandle, model_supports_streaming: bool) {
@@ -159,6 +166,20 @@ fn main() {
     assert_eq!(cleared.state, None);
     assert_eq!(cleared.update.failures, 0);
     assert!(!cleared.update.clipboard_copied);
+
+    // A visible Quick Note card holds back passive dictation updates; a new
+    // dictation phase still takes the overlay back.
+    *OVERLAY_NOTICE.lock().unwrap() = OverlayNotice::new();
+    let app = AppHandle { settings: Settings { overlay_style: OverlayStyle::Minimal }, emitted: Mutex::new(vec![]) };
+    QUICK_NOTE_OVERLAY_ACTIVE.store(true, Ordering::SeqCst);
+    QUICK_NOTE_OVERLAY_GEN.store(0, Ordering::SeqCst);
+    hide_recording_overlay(&app);
+    assert_eq!(sync_overlay_on_main(&app).state, Some("quick_note"));
+    assert!(app.emitted.lock().unwrap().is_empty());
+    show_recording_overlay(&app);
+    assert!(!QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst));
+    assert_eq!(QUICK_NOTE_OVERLAY_GEN.load(Ordering::SeqCst), 1);
+    assert_eq!(sync_overlay_on_main(&app).state, Some("recording"));
 }
 '''.replace("NOTICE_PATH", notice_path).replace("DELIVERY_PATH", delivery_path).replace("SNAPSHOT", snapshot).replace("WRAPPERS", wrappers).replace("SYNC", sync).replace("ENTRY", entry)
 OUTPUTS.mkdir(exist_ok=True)

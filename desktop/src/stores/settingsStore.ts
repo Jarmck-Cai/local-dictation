@@ -12,6 +12,8 @@ import type {
 } from "@/bindings";
 import { commands } from "@/bindings";
 import { toast } from "sonner";
+import i18next from "i18next";
+import { shortcutErrorMessage } from "../lib/shortcutErrors";
 
 interface SettingsStore {
   settings: Settings | null;
@@ -103,12 +105,21 @@ const settingUpdaters: {
     commands.changeShortcutActivationSetting(value as ShortcutActivation),
   hold_threshold_ms: (value) =>
     commands.changeHoldThresholdMsSetting(value as number),
-  selected_microphone: (value) =>
-    commands.setSelectedMicrophone(
+  selected_microphone: async (value) => {
+    const result = await commands.setSelectedMicrophone(
       (value as string) === "Default" || value === null
         ? "default"
         : (value as string),
-    ),
+    );
+    if (
+      result.status === "error" &&
+      String(result.error).includes("quick_note_recording_active")
+    ) {
+      toast.error(i18next.t("quickNotes.microphoneLocked"));
+      throw new Error(result.error);
+    }
+    return result;
+  },
   selected_channel: async (value) => {
     const result = await commands.setSelectedChannel(
       (value as number | null | undefined) ?? null,
@@ -427,7 +438,10 @@ export const useSettingsStore = create<SettingsStore>()(
       setUpdating(updateKey, true);
 
       try {
-        await commands.resetBinding(id);
+        const result = await commands.resetBinding(id);
+        if (result.status === "ok" && !result.data.success) {
+          toast.error(shortcutErrorMessage(result.data.error));
+        }
         await refreshSettings();
       } catch (error) {
         console.error(`Failed to reset binding ${id}:`, error);

@@ -35,6 +35,9 @@ pub struct QuickNoteManifest {
     pub note_sha256: Option<String>,
     #[serde(default)]
     pub retry_note_file: Option<String>,
+    /// Why capture ended when it was not stopped by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_end_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -45,6 +48,7 @@ pub struct QuickNoteDirectoryInfo {
     pub exists: bool,
     pub writable: bool,
     pub looks_like_sync_folder: bool,
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -62,6 +66,7 @@ pub struct QuickNoteEntrySummary {
     pub has_audio: bool,
     pub has_asr: bool,
     pub has_note: bool,
+    pub capture_end_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -97,6 +102,19 @@ pub fn looks_like_sync_folder(path: &Path) -> bool {
         "googledrive",
         "nextcloud",
         "syncthing",
+        "my drive",
+        "我的云端硬盘",
+        "baidunetdisk",
+        "baidusyncdisk",
+        "百度网盘",
+        "owncloud",
+        "seafile",
+        "pcloud",
+        "resilio",
+        "cloudstorage",
+        "mobile documents",
+        "box sync",
+        "megasync",
     ]
     .iter()
     .any(|needle| lowered.contains(needle))
@@ -119,6 +137,7 @@ pub fn directory_info(configured: Option<&str>, home: &Path) -> QuickNoteDirecto
         exists,
         writable,
         looks_like_sync_folder: looks_like_sync_folder(&path),
+        problem: None,
     }
 }
 
@@ -398,6 +417,7 @@ fn summarize_folder(root: &Path, folder: &Path) -> Result<QuickNoteEntrySummary,
         title: None,
         note_sha256: None,
         retry_note_file: None,
+        capture_end_reason: None,
     });
     let note_path = folder.join(NOTE_MD);
     let note_edited = match (&manifest.note_sha256, note_path.exists()) {
@@ -423,6 +443,7 @@ fn summarize_folder(root: &Path, folder: &Path) -> Result<QuickNoteEntrySummary,
         has_audio: folder.join(SOURCE_WAV).is_file(),
         has_asr: folder.join(ASR_TXT).is_file(),
         has_note: note_path.is_file(),
+        capture_end_reason: manifest.capture_end_reason,
     })
 }
 
@@ -496,7 +517,7 @@ fn is_month_dir(path: &Path) -> bool {
         .is_some_and(|name| name.len() == 2 && name.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn probe_writable(dir: &Path) -> bool {
+pub(super) fn probe_writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
@@ -508,6 +529,10 @@ fn probe_writable(dir: &Path) -> bool {
         }
         Err(_) => false,
     }
+}
+
+pub(super) fn check_root_links(root: &Path) -> Result<(), String> {
+    refuse_link_chain(root).map_err(|_| "quick_note_directory_link".to_string())
 }
 
 fn refuse_escaping_root(root: &Path) -> Result<(), String> {

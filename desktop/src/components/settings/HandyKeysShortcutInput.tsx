@@ -8,6 +8,7 @@ import { useSettings } from "../../hooks/useSettings";
 import { useOsType } from "../../hooks/useOsType";
 import { commands } from "@/bindings";
 import { toast } from "sonner";
+import { shortcutErrorMessage } from "@/lib/shortcutErrors";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { SECURE_INPUT_HELP_URL } from "../SecureInputWarning";
 
@@ -16,6 +17,9 @@ interface HandyKeysShortcutInputProps {
   grouped?: boolean;
   shortcutId: string;
   disabled?: boolean;
+  /** Extra controls shown beside the key while not recording one. */
+  actions?: React.ReactNode;
+  hideReset?: boolean;
 }
 
 interface HandyKeysEvent {
@@ -30,6 +34,8 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
   grouped = false,
   shortcutId,
   disabled = false,
+  actions,
+  hideReset = false,
 }) => {
   const { t } = useTranslation();
   const { getSetting, updateBinding, resetBinding, isUpdating, isLoading } =
@@ -96,11 +102,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
       await updateBinding(shortcutId, keysToCommit);
     } catch (error) {
       console.error("Failed to change binding:", error);
-      toast.error(
-        t("settings.general.shortcut.errors.set", {
-          error: String(error),
-        }),
-      );
+      toast.error(shortcutErrorMessage(error));
       await restoreOriginalBinding();
     }
 
@@ -359,10 +361,13 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
             {formatBoundKeys(binding.current_binding)}
           </div>
         )}
-        <ResetButton
-          onClick={() => resetBinding(shortcutId)}
-          disabled={isUpdating(`binding_${shortcutId}`)}
-        />
+        {!isRecording && actions}
+        {!hideReset && (
+          <ResetButton
+            onClick={() => resetBinding(shortcutId)}
+            disabled={isUpdating(`binding_${shortcutId}`)}
+          />
+        )}
       </div>
     </SettingContainer>
   );

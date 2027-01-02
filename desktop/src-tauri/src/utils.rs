@@ -101,7 +101,10 @@ pub fn cancel_current_operation(app: &AppHandle) {
     // Cancel any ongoing recording
     let audio_manager = app.state::<Arc<AudioRecordingManager>>();
     let recording_was_active = audio_manager.is_recording();
-    audio_manager.cancel_recording();
+    if !audio_manager.cancel_dictation_recording() {
+        info!("Cancellation ignored: Quick Note owns the recorder");
+        return;
+    }
 
     // Abandon any live streaming transcription
     let tm = app.state::<Arc<TranscriptionManager>>();

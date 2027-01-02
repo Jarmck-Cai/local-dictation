@@ -105,18 +105,33 @@ fn register_failure_listeners(app_handle: &AppHandle) {
 
 fn register_quick_note_overlay_listener(app_handle: &AppHandle) {
     let app = app_handle.clone();
+    // (last revision, session currently shown as live)
+    let seen = Mutex::new((0u64, 0u64));
     app_handle.listen("quick-note-capture-status", move |event| {
         let payload = serde_json::from_str::<serde_json::Value>(event.payload()).ok();
-        let phase = payload
-            .as_ref()
-            .and_then(|value| value.get("phase"))
+        let field = |name: &str| payload.as_ref().and_then(|value| value.get(name));
+        let number = |name: &str| field(name).and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let (revision, session) = (number("revision"), number("session_id"));
+        if revision < seen.0 {
+            return;
+        }
+        seen.0 = revision;
+        let phase = field("phase")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        let interrupted = field("end_reason").is_some_and(serde_json::Value::is_string);
         match phase {
-            "preparing" | "recording" => show_quick_note_overlay(&app),
+            "preparing" | "recording" | "saving" => {
+                // Hints within one session must not re-place the window.
+                if seen.1 != session || !QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
+                    seen.1 = session;
+                    show_quick_note_overlay(&app);
+                }
+            }
             "saved" => {
                 show_quick_note_overlay(&app);
-                schedule_hide_quick_note_overlay(&app, 2200);
+                schedule_hide_quick_note_overlay(&app, if interrupted { 4500 } else { 2200 });
             }
             "busy" | "error" => {
                 show_quick_note_overlay(&app);
@@ -216,7 +231,7 @@ fn overlay_dimensions(state: &str) -> (f64, f64) {
     } else if state == "streaming" {
         (OVERLAY_STREAM_WIDTH, OVERLAY_STREAM_HEIGHT)
     } else if state == "quick_note" {
-        (320.0, OVERLAY_HEIGHT)
+        (420.0, OVERLAY_HEIGHT)
     } else {
         (OVERLAY_WIDTH, OVERLAY_HEIGHT)
     }
@@ -844,7 +859,9 @@ fn update_overlay_position_on_main(app_handle: &AppHandle) {
 
         #[cfg(target_os = "windows")]
         {
-            let state = if overlay_failures() != 0 {
+            let state = if QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
+                "quick_note"
+            } else if overlay_failures() != 0 {
                 "error"
             } else if WINDOWS_OVERLAY_IS_STREAMING.load(Ordering::Relaxed) {
                 "streaming"
@@ -914,7 +931,8 @@ fn hide_overlay_on_main(app_handle: &AppHandle) {
                 // Hold the guard through hide so a new background update cannot
                 // land between validation and the native window operation.
                 let notice = OVERLAY_NOTICE.lock().unwrap_or_else(|e| e.into_inner());
-                if notice.can_hide(ticket) {
+                // A Quick Note started within this delay owns the window now.
+                if notice.can_hide(ticket) && !QUICK_NOTE_OVERLAY_ACTIVE.load(Ordering::SeqCst) {
                     let _ = window_clone.hide();
                 }
             });

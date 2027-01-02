@@ -5,6 +5,8 @@ import { ArrowLeft, FolderOpen, RefreshCw, Trash2 } from "lucide-react";
 import type { QuickNoteEntryDetail } from "@/bindings";
 import { commands } from "@/bindings";
 import {
+  awaitsManualStart,
+  endReasonKey,
   formatQuickNoteDuration,
   parseQuickNoteMarkdown,
   retryKindForEntry,
@@ -35,7 +37,13 @@ export function QuickNoteDetail({
     () => parseQuickNoteMarkdown(detail.note_markdown),
     [detail.note_markdown],
   );
-  const retryKind = retryKindForEntry(detail.summary);
+  const [started, setStarted] = useState(false);
+  const awaitingStart = awaitsManualStart(detail.summary) && !started;
+  const retryKind =
+    awaitsManualStart(detail.summary) && started
+      ? null
+      : retryKindForEntry(detail.summary);
+  const endReason = endReasonKey(detail.summary.capture_end_reason);
   const recordedAt = detail.summary.created_at
     ? new Date(detail.summary.created_at).toLocaleString(i18n.language)
     : "";
@@ -65,6 +73,11 @@ export function QuickNoteDetail({
           {formatQuickNoteDuration(detail.summary.duration_ms)}
         </p>
       </header>
+      {endReason && (
+        <p className="qs-quick-alert" role="status">
+          {t("quickNotes.overlay.savedAfter", { reason: t(endReason) })}
+        </p>
+      )}
       {parsed.cleanupMode === "plain" && (
         <span className="qs-quick-plain">{t("quickNotes.plainMode")}</span>
       )}
@@ -82,7 +95,13 @@ export function QuickNoteDetail({
           )}
         </>
       ) : (
-        <p className="qs-quick-caption">{t("quickNotes.status.processing")}</p>
+        <p className="qs-quick-caption">
+          {t(
+            awaitingStart
+              ? "quickNotes.awaitingStart"
+              : "quickNotes.status.processing",
+          )}
+        </p>
       )}
       <div className="qs-quick-section">
         <Button
@@ -140,15 +159,20 @@ export function QuickNoteDetail({
             variant="primary-soft"
             size="sm"
             disabled={retrying}
-            onClick={() => void onRetry()}
+            onClick={() => {
+              if (awaitingStart) setStarted(true);
+              void onRetry();
+            }}
           >
             <RefreshCw size={13} aria-hidden="true" />
             {t(
               retrying
                 ? "quickNotes.retrying"
-                : retryKind === "transcribe"
-                  ? "quickNotes.retryTranscribe"
-                  : "quickNotes.retryCleanup",
+                : awaitingStart
+                  ? "quickNotes.startTranscribe"
+                  : retryKind === "transcribe"
+                    ? "quickNotes.retryTranscribe"
+                    : "quickNotes.retryCleanup",
             )}
           </Button>
         )}

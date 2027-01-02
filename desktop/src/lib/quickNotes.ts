@@ -62,12 +62,22 @@ export const listStatusKind = (status: string): QuickNoteListStatus => {
 export const isQuickNoteProcessing = (status: string): boolean =>
   listStatusKind(status) === "processing";
 
+type RetryableEntry = Pick<
+  QuickNoteEntrySummary,
+  "status" | "failed_step" | "has_asr" | "has_note"
+> &
+  Partial<Pick<QuickNoteEntrySummary, "capture_end_reason">>;
+
+/** Saved while the app was closing, so it was never queued. */
+export const awaitsManualStart = (
+  entry: Pick<RetryableEntry, "status" | "capture_end_reason">,
+): boolean =>
+  entry.status === "saved" && entry.capture_end_reason === "app_exit";
+
 export const retryKindForEntry = (
-  entry: Pick<
-    QuickNoteEntrySummary,
-    "status" | "failed_step" | "has_asr" | "has_note"
-  >,
+  entry: RetryableEntry,
 ): QuickNoteRetryKind | null => {
+  if (awaitsManualStart(entry)) return "transcribe";
   if (isQuickNoteProcessing(entry.status)) return null;
   if (
     entry.failed_step === "transcribe" ||
@@ -148,15 +158,20 @@ const sectionAfter = (
   return body.slice(start, end).trim();
 };
 
+export const isCaptureActive = (phase: string): boolean =>
+  phase === "preparing" || phase === "recording" || phase === "saving";
+
 export const overlayVisibleForPhase = (phase: string): boolean =>
-  phase === "preparing" ||
-  phase === "recording" ||
+  isCaptureActive(phase) ||
   phase === "saved" ||
   phase === "busy" ||
   phase === "error";
 
-export const overlayAutoHideMs = (phase: string): number | null => {
-  if (phase === "saved") return 2200;
+export const overlayAutoHideMs = (
+  phase: string,
+  endReason?: string | null,
+): number | null => {
+  if (phase === "saved") return endReason ? 4500 : 2200;
   if (phase === "busy" || phase === "error") return 2800;
   if (phase === "empty_discarded") return 0;
   return null;
@@ -169,6 +184,7 @@ export const capturePhaseFromStatus = (
   switch (status.phase) {
     case "preparing":
     case "recording":
+    case "saving":
     case "saved":
     case "busy":
     case "error":
@@ -179,14 +195,178 @@ export const capturePhaseFromStatus = (
   }
 };
 
+/** Events from different threads can arrive out of order. */
+export const isNewerCaptureStatus = (
+  current: QuickNoteCaptureStatus | null,
+  next: QuickNoteCaptureStatus,
+): boolean =>
+  !current ||
+  (next.session_id >= current.session_id && next.revision > current.revision);
+
+export const captureElapsedMs = (
+  status: QuickNoteCaptureStatus | null,
+  now: number,
+): number => {
+  if (!status) return 0;
+  if (status.phase === "recording" && status.started_at_ms)
+    return Math.max(0, now - status.started_at_ms);
+  return status.duration_ms ?? 0;
+};
+
+const HINTS = ["other_shortcut_ignored", "dictation_ignored", "cancel_ignored"];
+const END_REASONS = [
+  "max_duration",
+  "device_lost",
+  "system_sleep",
+  "no_audio",
+  "app_exit",
+];
+
+export const CAPTURE_HINT_MS = 2500;
+
+export const captureHintKey = (hint: string | null | undefined) =>
+  hint && HINTS.includes(hint) ? `quickNotes.hints.${hint}` : null;
+
+export const endReasonKey = (reason: string | null | undefined) =>
+  reason && END_REASONS.includes(reason)
+    ? `quickNotes.endReasons.${reason}`
+    : null;
+
+/** How long a finished capture's message stays on the page. */
+export const pageNoticeMs = (status: QuickNoteCaptureStatus): number | null => {
+  if (status.phase === "busy" || status.phase === "empty_discarded")
+    return 4000;
+  if (status.phase === "saved") return status.end_reason ? 8000 : 4000;
+  return null;
+};
+
+const errorCode = (message: string | null | undefined) =>
+  (message ?? "").split(":")[0];
+
 export const captureErrorKey = (
   status: QuickNoteCaptureStatus | null,
 ): string | null => {
   if (!status) return null;
-  if (status.phase === "busy") return "quickNotes.capture.busy";
+  const code = errorCode(status.message);
+  if (status.phase === "busy") {
+    if (code === "quick_note_dictation_busy")
+      return "quickNotes.capture.busyDictation";
+    if (code === "quick_note_meeting_busy")
+      return "quickNotes.capture.busyMeeting";
+    return "quickNotes.capture.busy";
+  }
   if (status.phase !== "error") return null;
   if (status.recovery_path) return "quickNotes.capture.recovery";
-  return "quickNotes.capture.saveFailed";
+  switch (code) {
+    case "quick_note_mic_failed":
+      return "quickNotes.capture.micFailed";
+    case "quick_note_no_audio":
+      return "quickNotes.capture.noAudio";
+    case "quick_note_interrupted_empty":
+      return "quickNotes.capture.interruptedEmpty";
+    case "quick_note_directory_missing":
+      return "quickNotes.directoryErrors.quick_note_directory_missing";
+    case "quick_note_not_ready":
+    case "quick_note_internal_error":
+      return "quickNotes.capture.startFailed";
+    default:
+      return "quickNotes.capture.saveFailed";
+  }
+};
+
+/** Translation key for the overlay card's single line of text. */
+export const overlayLabelKey = (
+  status: QuickNoteCaptureStatus,
+  hint: string | null,
+): string => {
+  switch (status.phase) {
+    case "preparing":
+      return "overlay.quickNotePreparing";
+    case "recording":
+      if (hint) return "quickNotes.overlay.ignored";
+      return status.limit_soon
+        ? "quickNotes.overlay.limitSoon"
+        : "overlay.quickNoteRecording";
+    case "saving":
+      return "quickNotes.overlay.saving";
+    case "saved":
+      return endReasonKey(status.end_reason)
+        ? "quickNotes.overlay.savedAfter"
+        : "overlay.quickNoteSaved";
+    case "busy":
+      switch (errorCode(status.message)) {
+        case "quick_note_dictation_busy":
+          return "quickNotes.overlay.busyDictation";
+        case "quick_note_meeting_busy":
+          return "quickNotes.overlay.busyMeeting";
+        default:
+          return "overlay.quickNoteBusy";
+      }
+    default:
+      if (status.recovery_path) return "overlay.quickNoteError";
+      switch (errorCode(status.message)) {
+        case "quick_note_mic_failed":
+        case "quick_note_no_audio":
+          return "quickNotes.overlay.micFailed";
+        case "quick_note_directory_missing":
+          return "quickNotes.overlay.directoryMissing";
+        case "quick_note_interrupted_empty":
+        case "quick_note_not_ready":
+        case "quick_note_internal_error":
+          return "quickNotes.overlay.interrupted";
+        default:
+          return "overlay.quickNoteError";
+      }
+  }
+};
+
+const DIRECTORY_ERRORS = [
+  "quick_note_directory_app_data",
+  "quick_note_directory_install",
+  "quick_note_directory_temp",
+  "quick_note_directory_missing",
+  "quick_note_directory_not_directory",
+  "quick_note_directory_not_writable",
+  "quick_note_directory_link",
+  "quick_note_directory_locked",
+  "quick_note_directory_not_absolute",
+  "quick_note_directory_invalid",
+];
+
+export const directoryErrorKey = (message: string | null | undefined) => {
+  const code = errorCode(message);
+  return `quickNotes.directoryErrors.${
+    DIRECTORY_ERRORS.includes(code) ? code : "generic"
+  }`;
+};
+
+export const isForbiddenDirectory = (problem: string | null | undefined) =>
+  [
+    "quick_note_directory_app_data",
+    "quick_note_directory_install",
+    "quick_note_directory_temp",
+  ].includes(problem ?? "");
+
+export const MAPPING_PRESET_KEYS = Array.from(
+  { length: 12 },
+  (_, index) => `f${index + 13}`,
+);
+
+export const shortcutConflictId = (error: unknown): string | null =>
+  /shortcut_conflict:(\w+)/.exec(String(error))?.[1] ?? null;
+
+/** Only the latest request may apply its result. */
+export const createRequestGate = () => {
+  let latest = 0;
+  return {
+    begin: () => {
+      const ticket = ++latest;
+      return () => ticket === latest;
+    },
+    cancel: () => {
+      latest += 1;
+    },
+  };
 };
 
 export const entryTitle = (

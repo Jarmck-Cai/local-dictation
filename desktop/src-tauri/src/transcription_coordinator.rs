@@ -1044,9 +1044,13 @@ impl TranscriptionCoordinator {
     /// Claim the shared microphone slot for Quick Note capture only.
     /// The permit must be dropped as soon as `source.wav` is saved.
     pub fn try_claim_quick_note_capture(&self) -> Result<RecordingPermit, String> {
-        self.recording_gate
-            .try_claim()
-            .ok_or_else(|| "quick_note_capture_busy".to_string())
+        self.recording_gate.try_claim().ok_or_else(|| {
+            if self.current_recording_id().is_some() {
+                "quick_note_dictation_busy".to_string()
+            } else {
+                "quick_note_meeting_busy".to_string()
+            }
+        })
     }
 
     /// Capture this identifier before spawning the matching stop pipeline.
@@ -1205,7 +1209,7 @@ fn run_effect(
                         .maybe_unload_immediately("failed recording startup")
                 },
             );
-            if capture_busy {
+            if capture_busy && !crate::quick_note::ignore_foreign_input(app, "dictation_ignored") {
                 let _ = app.emit("dictation-capture-busy", ());
             }
         }

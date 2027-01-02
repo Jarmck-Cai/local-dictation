@@ -61,6 +61,7 @@ impl TrayIconState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MenuInputs {
     busy: bool,
+    quick_note_recording: bool,
     warning: bool,
     model_loaded: bool,
     selected_model: String,
@@ -80,6 +81,7 @@ struct TrayDesired {
 struct TrayInner {
     /// Intent set by [`set_tray_state`].
     icon_state: TrayIconState,
+    quick_note_recording: bool,
     /// Latest computed snapshot, waiting to be (or just) applied.
     desired: Option<TrayDesired>,
     /// Icon the native tray currently shows. Only updated when `set_icon`
@@ -107,6 +109,7 @@ impl TrayState {
     pub fn new() -> Self {
         Self(Mutex::new(TrayInner {
             icon_state: TrayIconState::Idle,
+            quick_note_recording: false,
             desired: None,
             applied_icon: None,
             applied_menu: None,
@@ -224,6 +227,17 @@ pub fn set_tray_state(app: &AppHandle, state: TrayIconState) {
     sync_tray_with(app, |inner| inner.icon_state = state);
 }
 
+/// Shows the recording icon and a "stop and save" entry during Quick Note
+/// capture. Kept apart from the dictation state so neither overwrites the other.
+pub fn set_quick_note_recording(app: &AppHandle, recording: bool) {
+    let unchanged = app
+        .try_state::<TrayState>()
+        .is_none_or(|state| state.lock().quick_note_recording == recording);
+    if !unchanged {
+        sync_tray_with(app, |inner| inner.quick_note_recording = recording);
+    }
+}
+
 /// Re-syncs the tray after something other than the recording state changed
 /// (theme, Secure Input warning). The recording state itself is preserved.
 pub fn refresh_tray_icon(app: &AppHandle) {
@@ -254,11 +268,11 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
 
     // Record intent and claim a sequence number in one critical section, so
     // sequence order == the order in which state changes were requested.
-    let (seq, icon_state) = {
+    let (seq, icon_state, quick_note_recording) = {
         let mut inner = state.lock();
         update(&mut inner);
         inner.next_seq += 1;
-        (inner.next_seq, inner.icon_state)
+        (inner.next_seq, inner.icon_state, inner.quick_note_recording)
     };
 
     // Tray not built yet (early secure-input monitor callbacks). The intent
@@ -267,7 +281,7 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
         return;
     }
 
-    let desired = compute_desired(app, icon_state);
+    let desired = compute_desired(app, icon_state, quick_note_recording);
 
     // Decode the icon off the main thread, once per path, outside the lock.
     let needs_icon = !state.lock().icons.contains_key(desired.icon_path);
@@ -314,7 +328,11 @@ fn sync_tray_with(app: &AppHandle, update: impl FnOnce(&mut TrayInner)) {
     }
 }
 
-fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
+fn compute_desired(
+    app: &AppHandle,
+    icon_state: TrayIconState,
+    quick_note_recording: bool,
+) -> TrayDesired {
     let settings = settings::get_settings(app);
     let theme = get_current_theme(app);
     let warning = crate::secure_input::tray_warning_active(app);
@@ -330,9 +348,18 @@ fn compute_desired(app: &AppHandle, icon_state: TrayIconState) -> TrayDesired {
     downloaded_models.sort_by(|a, b| a.1.cmp(&b.1));
 
     TrayDesired {
-        icon_path: get_icon_path(theme, icon_state, warning),
+        icon_path: get_icon_path(
+            theme,
+            if quick_note_recording {
+                TrayIconState::Recording
+            } else {
+                icon_state
+            },
+            warning,
+        ),
         menu: MenuInputs {
             busy: icon_state.is_busy(),
+            quick_note_recording,
             warning,
             model_loaded,
             selected_model: settings.selected_model,
@@ -590,6 +617,17 @@ fn build_menu(app: &AppHandle, inputs: &MenuInputs) -> tauri::Result<(Menu<tauri
     // Both layouts start with [version, separator, ...]; slot the warning in
     // right below the version line so it's the first actionable thing seen.
     let mut tooltip = version_label;
+    if inputs.quick_note_recording {
+        let label = if strings.stop_quick_note.is_empty() {
+            get_tray_translations(Some("en".to_string())).stop_quick_note
+        } else {
+            strings.stop_quick_note.clone()
+        };
+        let stop_i = MenuItem::with_id(app, "quick_note_stop", &label, true, None::<&str>)?;
+        menu.insert(&stop_i, 2)?;
+        menu.insert(&separator()?, 3)?;
+        tooltip = format!("{} · {}", tooltip, label);
+    }
     if let Some(warning_item) = secure_input_warning {
         menu.insert(&warning_item, 2)?;
         menu.insert(&separator()?, 3)?;
@@ -694,6 +732,7 @@ mod tests {
     fn inputs(busy: bool) -> MenuInputs {
         MenuInputs {
             busy,
+            quick_note_recording: false,
             warning: false,
             model_loaded: true,
             selected_model: "small".to_string(),

@@ -225,6 +225,46 @@
 }
 .scard.compact.quick-note .swork-label {
   max-width: 240px;
+  font-variant-numeric: tabular-nums;
+}
+/* Live capture: dot | label | stop button. Keep below the 420px window. */
+.scard.compact.quick-note.live {
+  width: 380px;
+}
+.scard.compact.quick-note.live .sbase {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  padding-right: 6px;
+}
+.scard.compact.quick-note.live .swork-label {
+  max-width: none;
+  color: var(--color-text);
+}
+.quick-note-stop {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--s-accent) 32%, var(--s-surface));
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.quick-note-stop svg {
+  width: 9px;
+  height: 9px;
+}
+.quick-note-stop:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--s-accent) 46%, var(--s-surface));
+}
+.quick-note-stop:disabled {
+  cursor: wait;
+  opacity: 0.6;
 }
 
 .scard.error {

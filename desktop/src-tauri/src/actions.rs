@@ -1002,6 +1002,10 @@ struct CancelAction;
 
 impl ShortcutAction for CancelAction {
     fn start(&self, app: &AppHandle, _binding_id: &str, _shortcut_str: &str) {
+        // Dictation cancellation never discards a Quick Note recording.
+        if crate::quick_note::ignore_foreign_input(app, "cancel_ignored") {
+            return;
+        }
         // stop() takes the session before beginning processing. Only a session
         // still owned by an active recording needs its own cancellation row;
         // the processing task records its cancellation otherwise.

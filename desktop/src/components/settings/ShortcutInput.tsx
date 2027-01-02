@@ -8,6 +8,8 @@ interface ShortcutInputProps {
   grouped?: boolean;
   shortcutId: string;
   disabled?: boolean;
+  actions?: React.ReactNode;
+  hideReset?: boolean;
 }
 
 /**

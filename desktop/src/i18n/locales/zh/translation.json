@@ -1,5 +1,6 @@
 {
   "tray": {
+    "stopQuickNote": "停止并保存随手记",
     "settings": "设置...",
     "checkUpdates": "检查更新...",
     "copyLastTranscript": "复制最新转录",
@@ -214,11 +215,16 @@
             "description": "默认 Ctrl+Shift+F9。点回输入框，按下并松开后补贴最近终稿；尽量恢复原剪贴板，不支持的内容可能被替换。不重新识别或整理，不自动发送。"
           },
           "quick_note": {
-            "name": "随手记",
-            "description": "默认 F9。按住录音，松开后保存原音并在后台转录整理。清空快捷键即关闭全局键。"
+            "name": "随手记（按住录音）",
+            "description": "默认 F9。按住录音，松开后保存。清空即关闭这个全局快捷键。"
+          },
+          "quick_note_toggle": {
+            "name": "随手记（切换录音）",
+            "description": "按一次开始录音，再按一次停止并保存。默认未绑定。配合外部映射工具时，建议选用 F13 到 F24。"
           }
         },
         "errors": {
+          "conflict": "这个快捷键与「{{name}}」冲突，请换一个。",
           "restore": "无法恢复原始快捷键",
           "set": "无法设置快捷键: {{error}}",
           "reset": "无法将快捷键重置为原始值"

@@ -1,5 +1,6 @@
 {
   "tray": {
+    "stopQuickNote": "停止並儲存隨手記",
     "settings": "設定...",
     "checkUpdates": "檢查更新...",
     "copyLastTranscript": "複製最新轉錄",
