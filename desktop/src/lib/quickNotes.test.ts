@@ -18,7 +18,7 @@ import {
   type QuickNoteCaptureStatus,
   entryTitle,
   formatQuickNoteDuration,
-  listStatusKind,
+  retryLabelKey,
   mergeUpdatedEntry,
   overlayAutoHideMs,
   overlayVisibleForPhase,
@@ -47,51 +47,6 @@ const status = (
 assert.equal(formatQuickNoteDuration(0), "00:00");
 assert.equal(formatQuickNoteDuration(65_000), "01:05");
 assert.equal(formatQuickNoteDuration(10 * 60 * 1000), "10:00");
-
-assert.equal(listStatusKind("complete"), null);
-assert.equal(listStatusKind("saved"), "processing");
-assert.equal(listStatusKind("transcribing"), "processing");
-assert.equal(listStatusKind("transcribed"), "processing");
-assert.equal(listStatusKind("noting"), "processing");
-assert.equal(listStatusKind("failed"), "failed");
-
-assert.equal(
-  retryKindForEntry({
-    status: "failed",
-    failed_step: "transcribe",
-    has_asr: false,
-    has_note: false,
-  }),
-  "transcribe",
-);
-assert.equal(
-  retryKindForEntry({
-    status: "failed",
-    failed_step: "note_cleanup",
-    has_asr: true,
-    has_note: false,
-  }),
-  "cleanup",
-);
-assert.equal(
-  retryKindForEntry({
-    status: "complete",
-    failed_step: null,
-    has_asr: true,
-    has_note: true,
-    capture_end_reason: null,
-  }),
-  null,
-);
-assert.equal(
-  retryKindForEntry({
-    status: "transcribing",
-    failed_step: null,
-    has_asr: false,
-    has_note: false,
-  }),
-  null,
-);
 
 const parsed = parseQuickNoteMarkdown(`---
 id: 20270101-120000-abcd
@@ -124,6 +79,9 @@ cleanup_mode: plain
 原文保留。
 `);
 assert.equal(plain.cleanupMode, "plain");
+assert.equal(plain.faithful, "原文保留。");
+assert.equal(plain.isRaw, true);
+assert.equal(parsed.isRaw, false);
 assert.equal(plain.aiNotes, "");
 
 assert.equal(overlayVisibleForPhase("recording"), true);
@@ -176,6 +134,13 @@ const merged = mergeUpdatedEntry(
       has_asr: false,
       has_note: false,
       capture_end_reason: null,
+      display_state: "done",
+      is_active: false,
+      retry_kind: null,
+      cleanup_status: null,
+      cleanup_reason: null,
+      asr_route: null,
+      cleanup_route: null,
     },
   ],
   {
@@ -193,6 +158,13 @@ const merged = mergeUpdatedEntry(
     has_asr: true,
     has_note: true,
     capture_end_reason: null,
+    display_state: "done",
+    is_active: false,
+    retry_kind: null,
+    cleanup_status: null,
+    cleanup_reason: null,
+    asr_route: null,
+    cleanup_route: null,
   },
 );
 assert.equal(merged[0]?.id, "a");
@@ -245,7 +217,7 @@ assert.equal(
 );
 assert.equal(captureElapsedMs(null, 1), 0);
 
-assert.equal(overlayLabelKey(live, null), "overlay.quickNoteRecording");
+assert.equal(overlayLabelKey(live, null), "quickNotes.overlayState.recording");
 assert.equal(
   overlayLabelKey({ ...live, limit_soon: true }, null),
   "quickNotes.overlay.limitSoon",
@@ -258,7 +230,7 @@ assert.equal(captureHintKey("unknown"), null);
 assert.equal(endReasonKey("user"), null);
 assert.equal(
   overlayLabelKey(status({ phase: "saved", end_reason: "max_duration" }), null),
-  "quickNotes.overlay.savedAfter",
+  "quickNotes.overlayAfterReason.saved",
 );
 const micFailed = status({
   phase: "error",
@@ -292,19 +264,38 @@ assert.equal(newer(), true);
 gate.cancel();
 assert.equal(newer(), false);
 
+// Saved on exit: queued for recovery, or left for a manual start.
 const savedOnExit = {
-  status: "saved",
-  failed_step: null,
-  has_asr: false,
-  has_note: false,
+  display_state: "needs_retry",
+  is_active: false,
+  retry_kind: "transcribe",
+  cleanup_status: null,
+  error: "recovery_limit",
   capture_end_reason: "app_exit",
 };
 assert.equal(awaitsManualStart(savedOnExit), true);
 assert.equal(retryKindForEntry(savedOnExit), "transcribe");
 assert.equal(
-  retryKindForEntry({ ...savedOnExit, capture_end_reason: null }),
-  null,
+  retryLabelKey(savedOnExit, "transcribe"),
+  "quickNotes.startTranscribe",
 );
+assert.equal(
+  awaitsManualStart({ ...savedOnExit, capture_end_reason: null }),
+  false,
+);
+assert.equal(
+  awaitsManualStart({ ...savedOnExit, error: "audio_unreadable" }),
+  false,
+);
+const resuming = {
+  ...savedOnExit,
+  display_state: "saved",
+  is_active: true,
+  retry_kind: null,
+  error: null,
+};
+assert.equal(awaitsManualStart(resuming), false);
+assert.equal(retryKindForEntry(resuming), null);
 
 // Every generated key exists in both languages.
 const generated = [

@@ -8,8 +8,8 @@ use super::gesture::{
 use std::time::Duration;
 
 use super::pipeline::{
-    join_transcripts, render_cleaned_note, render_plain_note, retry_write_note_for_test,
-    split_samples_for_gateway, NoteCleanupRequest, NoteCleanupResponse,
+    join_transcripts, render_cleaned_note, render_raw_note, split_samples_for_gateway,
+    NoteCleanupRequest, NoteCleanupResponse,
 };
 use super::storage::{
     self, atomic_write, list_entries, new_note_id, note_folder, sha256_hex, write_manifest,
@@ -48,8 +48,7 @@ fn sample_manifest(id: &str) -> QuickNoteManifest {
         cleanup_route: None,
         title: None,
         note_sha256: None,
-        retry_note_file: None,
-        capture_end_reason: None,
+        ..Default::default()
     }
 }
 
@@ -507,7 +506,7 @@ fn three_file_atomic_storage_round_trip() {
     atomic_write(&folder.join(ASR_TXT), "原始识别".as_bytes()).unwrap();
     let mut manifest = sample_manifest(&id);
     write_manifest(&folder, &manifest).unwrap();
-    let markdown = render_plain_note(&manifest, "原始识别");
+    let markdown = render_raw_note(&manifest, "原始识别");
     atomic_write(&folder.join(NOTE_MD), markdown.as_bytes()).unwrap();
     manifest.note_sha256 = Some(sha256_hex(markdown.as_bytes()));
     write_manifest(&folder, &manifest).unwrap();
@@ -575,15 +574,16 @@ fn retry_never_overwrites_source_wav_or_asr_and_preserves_edited_note() {
     let original_wav = fs::read(folder.join(SOURCE_WAV)).unwrap();
     atomic_write(&folder.join(ASR_TXT), "首次原文".as_bytes()).unwrap();
     let mut manifest = sample_manifest("20270101-120000-abcd");
-    let original_note = render_plain_note(&manifest, "首次原文");
+    let original_note = render_raw_note(&manifest, "首次原文");
     atomic_write(&folder.join(NOTE_MD), original_note.as_bytes()).unwrap();
     manifest.note_sha256 = Some(sha256_hex(original_note.as_bytes()));
     write_manifest(&folder, &manifest).unwrap();
 
     fs::write(folder.join(NOTE_MD), "人工改过的笔记").unwrap();
-    let rewritten = render_plain_note(&manifest, "不应覆盖");
-    let (_hash, retry) = retry_write_note_for_test(&folder, &manifest, &rewritten).unwrap();
-    assert!(retry.is_some());
+    let rewritten = render_raw_note(&manifest, "不应覆盖");
+    let committed =
+        storage::commit_note(&folder, &mut manifest, &rewritten, Default::default()).unwrap();
+    assert_eq!(committed, Err("note_edited"));
     assert_eq!(
         fs::read_to_string(folder.join(NOTE_MD)).unwrap(),
         "人工改过的笔记"
@@ -629,8 +629,9 @@ fn note_cleanup_contract_and_markdown_rendering() {
     assert!(markdown.contains("# 明天开会"));
     assert!(markdown.contains("## 忠实整理"));
     assert!(markdown.contains("## AI 理解与疑问"));
-    let plain = render_plain_note(&sample_manifest("20270101-120000-abcd"), "只保留原文");
-    assert!(plain.contains("cleanup_mode: plain"));
+    let plain = render_raw_note(&sample_manifest("20270101-120000-abcd"), "只保留原文");
+    assert!(plain.contains("cleanup_mode: raw"));
+    assert!(plain.contains("## 原文"));
     assert!(!plain.contains("## AI 理解与疑问"));
 }
 

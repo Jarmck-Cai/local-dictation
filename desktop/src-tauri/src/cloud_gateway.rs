@@ -390,6 +390,13 @@ pub fn save_cloud_gateway_config(
     };
 
     if view.effective_mode == RecognitionMode::LocalOnly {
+        dictation_cleanup::revoke_note_cloud(
+            if view.recognition_mode == RecognitionMode::LocalOnly {
+                "local_only"
+            } else {
+                "gateway_not_configured"
+            },
+        );
         if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
             tm.initiate_model_load();
         }
@@ -433,6 +440,7 @@ pub fn clear_cloud_gateway_token(app: AppHandle) -> Result<CloudGatewayView, Str
         }
         build_view(&app)
     };
+    dictation_cleanup::revoke_note_cloud("gateway_not_configured");
     if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
         tm.initiate_model_load();
     }
@@ -779,7 +787,94 @@ pub(crate) fn capture_text_cleanup(app: &AppHandle) -> Result<TextCleanupGateway
     })
 }
 
+/// Effective recognition route used to gate Quick Note cloud work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoteRecognitionRoute {
+    Cloud,
+    LocalOnly,
+    GatewayMissing,
+}
+
+/// Resolve the effective route and capture credentials under one lock.
+pub(crate) fn capture_note_route(
+    app: &AppHandle,
+) -> (NoteRecognitionRoute, Option<TextCleanupGateway>) {
+    let Ok(_lock) = GATEWAY_IO.lock() else {
+        return (NoteRecognitionRoute::GatewayMissing, None);
+    };
+    let settings = get_settings(app);
+    if settings.recognition_mode != RecognitionMode::CloudFirst {
+        return (NoteRecognitionRoute::LocalOnly, None);
+    }
+    let url = validate_gateway_url(&settings.gateway_url).unwrap_or_default();
+    if url.is_empty() {
+        return (NoteRecognitionRoute::GatewayMissing, None);
+    }
+    match load_token(app) {
+        Ok(token) => (
+            NoteRecognitionRoute::Cloud,
+            Some(TextCleanupGateway { url, token }),
+        ),
+        Err(_) => (NoteRecognitionRoute::GatewayMissing, None),
+    }
+}
+
+const MAX_NOTE_CLEANUP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+fn note_transport_error(error: reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "note_cleanup_timeout"
+    } else {
+        "note_cleanup_unreachable"
+    }
+}
+
 impl TextCleanupGateway {
+    /// One bounded `POST /v1/notes/cleanup`. Callers gate and cancel it.
+    pub(crate) async fn note_cleanup(
+        &self,
+        request: &crate::quick_note::NoteCleanupRequest,
+        timeout_ms: u64,
+    ) -> Result<crate::quick_note::NoteCleanupResponse, &'static str> {
+        if request.raw_text.len() > 128 * 1024 {
+            return Err("note_cleanup_text_too_large");
+        }
+        let client = GATEWAY_HTTP.as_ref().map_err(|reason| *reason)?;
+        let mut response = client
+            .post(format!("{}/v1/notes/cleanup", self.url))
+            .header(reqwest::header::AUTHORIZATION, bearer_header(&self.token)?)
+            .json(request)
+            .timeout(Duration::from_millis(timeout_ms))
+            .send()
+            .await
+            .map_err(note_transport_error)?;
+        if !response.status().is_success() {
+            return Err(match response.status().as_u16() {
+                401 | 403 => "gateway_unauthorized",
+                402 => "note_cleanup_quota_exhausted",
+                404 => "note_cleanup_unavailable",
+                413 => "note_cleanup_text_too_large",
+                429 => "note_cleanup_rate_limited",
+                500..=599 => "note_cleanup_upstream_error",
+                _ => "note_cleanup_http_error",
+            });
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_NOTE_CLEANUP_RESPONSE_BYTES as u64)
+        {
+            return Err("note_cleanup_response_too_large");
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(note_transport_error)? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_NOTE_CLEANUP_RESPONSE_BYTES {
+                return Err("note_cleanup_response_too_large");
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "note_cleanup_invalid_response")
+    }
+
     pub(crate) async fn cleanup(
         &self,
         strength: CleanupStrength,
@@ -1316,66 +1411,18 @@ fn process_dictate_response(
     }
 }
 
-pub(crate) async fn quick_note_dictate_raw(
+/// Transcribe one Quick Note chunk. Credentials are re-read per chunk, so a
+/// switch to local recognition stops any later upload.
+pub(crate) async fn quick_note_dictate_chunk(
     app: &AppHandle,
     samples: &[f32],
 ) -> Result<String, &'static str> {
-    let cleanup = crate::dictation_cleanup::capture_session(app);
-    let session = capture_session(app, &cleanup);
+    let session = capture_session(app, &CleanupSession::unavailable());
     let active = session.active.as_ref().ok_or("gateway_not_active")?;
-    let chunks = crate::quick_note::pipeline::split_samples_for_gateway(samples);
-    let mut parts = Vec::new();
-    for chunk in chunks {
-        let timeout =
-            Duration::from_millis(crate::quick_note::pipeline::dictate_timeout_ms(chunk.len()));
-        let wire = dictate_batch(app, active, chunk, timeout).await?;
-        parts.push(wire.raw_text);
-    }
-    Ok(crate::quick_note::pipeline::join_transcripts(&parts))
-}
-
-pub(crate) async fn quick_note_cleanup(
-    app: &AppHandle,
-    request: &crate::quick_note::NoteCleanupRequest,
-) -> Result<crate::quick_note::NoteCleanupResponse, String> {
-    if request.raw_text.len() > 128 * 1024 {
-        return Err("note_cleanup_text_too_large".into());
-    }
-    let gateway = capture_text_cleanup(app).map_err(str::to_string)?;
-    let client = GATEWAY_HTTP.as_ref().map_err(|reason| reason.to_string())?;
-    let response = client
-        .post(format!("{}/v1/notes/cleanup", gateway.url))
-        .header(
-            reqwest::header::AUTHORIZATION,
-            bearer_header(&gateway.token).map_err(str::to_string)?,
-        )
-        .json(request)
-        .timeout(Duration::from_millis(
-            crate::quick_note::pipeline::cleanup_timeout_ms(),
-        ))
-        .send()
-        .await
-        .map_err(|error| {
-            if error.is_timeout() {
-                "note_cleanup_timeout".to_string()
-            } else {
-                "note_cleanup_unreachable".to_string()
-            }
-        })?;
-    if !response.status().is_success() {
-        return Err(match response.status().as_u16() {
-            401 | 403 => "gateway_unauthorized".into(),
-            404 => "note_cleanup_unavailable".into(),
-            413 => "note_cleanup_text_too_large".into(),
-            429 => "note_cleanup_rate_limited".into(),
-            500..=599 => "note_cleanup_upstream_error".into(),
-            _ => "note_cleanup_http_error".into(),
-        });
-    }
-    response
-        .json::<crate::quick_note::NoteCleanupResponse>()
-        .await
-        .map_err(|_| "note_cleanup_invalid_response".into())
+    let timeout = Duration::from_millis(crate::quick_note::pipeline::dictate_timeout_ms(
+        samples.len(),
+    ));
+    Ok(dictate_batch(app, active, samples, timeout).await?.raw_text)
 }
 
 #[cfg(test)]
@@ -1423,6 +1470,117 @@ mod tests {
         let (ct, body) = build_multipart_dictate_body(&wav, r#"{"language":"auto"}"#);
         assert!(ct.starts_with("multipart/form-data; boundary=----QingshuGatewayBoundary"));
         assert!(body.windows(4).any(|w| w == b"RIFF"));
+    }
+
+    /// Serve one canned HTTP response and return the raw request.
+    fn note_cleanup_once(
+        reply: Vec<u8>,
+        delay: Duration,
+        timeout_ms: u64,
+    ) -> (
+        Result<crate::quick_note::NoteCleanupResponse, &'static str>,
+        String,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = TextCleanupGateway {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            token: SecretBytes(b"qsgw_fake_test_token".to_vec()),
+        };
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let count = stream.read(&mut buffer).unwrap_or(0);
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_lowercase();
+                    let length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(delay);
+            let _ = stream.write_all(&reply);
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let request = crate::quick_note::NoteCleanupRequest {
+            raw_text: "synthetic".into(),
+            language: None,
+            hint_terms: Some(vec!["Qingshu".into()]),
+            duration_ms: Some(1000),
+            recorded_at: None,
+        };
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(gateway.note_cleanup(&request, timeout_ms));
+        (result, server.join().unwrap())
+    }
+
+    fn http_reply(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn note_cleanup_posts_with_captured_credentials_and_keeps_fallback_fields() {
+        let body = json!({"title":"t","faithful_markdown":"synthetic","ai_notes_markdown":"",
+            "provider":"p","model":"m","cleanup_ms":3,"fallback_used":true,
+            "fallback_reason":"openai_monthly_budget_exhausted"})
+        .to_string();
+        let (result, request) =
+            note_cleanup_once(http_reply("200 OK", &body), Duration::ZERO, 5_000);
+        let response = result.unwrap();
+        assert!(response.fallback_used);
+        assert_eq!(
+            response.fallback_reason.as_deref(),
+            Some("openai_monthly_budget_exhausted")
+        );
+        assert!(request.starts_with("POST /v1/notes/cleanup "));
+        assert!(request.contains("Bearer qsgw_fake_test_token"));
+        assert!(request.contains("Qingshu"));
+    }
+
+    #[test]
+    fn note_cleanup_bounds_response_size_and_maps_failures() {
+        let declared = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_NOTE_CLEANUP_RESPONSE_BYTES + 1
+        );
+        let mut streamed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+        streamed.resize(
+            streamed.len() + MAX_NOTE_CLEANUP_RESPONSE_BYTES + 4096,
+            b' ',
+        );
+        for reply in [declared.into_bytes(), streamed] {
+            let (result, _) = note_cleanup_once(reply, Duration::ZERO, 5_000);
+            assert_eq!(result.unwrap_err(), "note_cleanup_response_too_large");
+        }
+        for (status, expected) in [
+            ("429 Too Many Requests", "note_cleanup_rate_limited"),
+            ("402 Payment Required", "note_cleanup_quota_exhausted"),
+            ("401 Unauthorized", "gateway_unauthorized"),
+            ("200 OK", "note_cleanup_invalid_response"),
+        ] {
+            let (result, _) = note_cleanup_once(http_reply(status, "{}"), Duration::ZERO, 5_000);
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        let (result, _) = note_cleanup_once(Vec::new(), Duration::from_millis(600), 150);
+        assert_eq!(result.unwrap_err(), "note_cleanup_timeout");
     }
 
     #[test]

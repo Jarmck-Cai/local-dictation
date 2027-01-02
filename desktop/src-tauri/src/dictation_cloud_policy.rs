@@ -114,6 +114,49 @@ impl CloudGate {
         })
     }
 
+    /// Ticket for background work that obeys this gate but never feeds it.
+    /// Once the cooldown window has elapsed such work may proceed without
+    /// taking the half-open probe, which stays reserved for dictation.
+    pub(crate) fn capture_observer(&self, now_ms: u64) -> CloudTicket {
+        CloudTicket {
+            generation: self.generation,
+            blocked: self.observer_block(now_ms),
+            allow_recovery: false,
+        }
+    }
+
+    pub(crate) fn admit_observer(
+        &self,
+        ticket: CloudTicket,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if let Some(reason) = ticket.blocked {
+            return Err(reason);
+        }
+        if !self.observer_current(ticket) {
+            return Err("cloud_paused_during_cleanup");
+        }
+        match self.observer_block(now_ms) {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
+    /// Only an explicit user pause or resume revokes admitted observer work.
+    pub(crate) fn observer_current(&self, ticket: CloudTicket) -> bool {
+        !self.manual_paused && ticket.generation == self.generation
+    }
+
+    fn observer_block(&self, now_ms: u64) -> Option<&'static str> {
+        if self.manual_paused {
+            Some("cloud_paused")
+        } else if self.remaining_ms(now_ms) > 0 {
+            Some("cloud_cooldown")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn finish(&mut self, permit: CloudPermit, result: Completion, now_ms: u64) {
         if !self.current(permit) {
             return;

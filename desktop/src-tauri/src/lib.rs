@@ -275,6 +275,7 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     if cloud_gateway::should_auto_sync_on_startup(app_handle) {
         cloud_gateway::schedule_auto_vocabulary_sync(app_handle);
     }
+    quick_note::start_recovery(app_handle);
 
     // Note: Shortcuts are NOT initialized here.
     // The frontend is responsible for calling the `initialize_shortcuts` command
