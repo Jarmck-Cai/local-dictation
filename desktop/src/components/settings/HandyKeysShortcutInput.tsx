@@ -39,103 +39,128 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
   const [originalBinding, setOriginalBinding] = useState<string>("");
   const shortcutRef = useRef<HTMLDivElement | null>(null);
   const unlistenRef = useRef<(() => void) | null>(null);
-  // Use a ref to track currentKeys for the event handler (avoids stale closure)
   const currentKeysRef = useRef<string>("");
-  // Track keyed vs modifier-only captures separately so a combo commits only
-  // on its key's release and a modifier-only shortcut only once every
-  // modifier is released. Committing on the *first* release (the old
-  // behavior) silently saved just the modifier whenever the key event never
-  // arrived — e.g. while macOS Secure Input is active (issue #1578).
   const keyedShortcutRef = useRef<string>("");
   const modifierOnlyShortcutRef = useRef<string>("");
+  const isRecordingRef = useRef(false);
+  const originalBindingRef = useRef("");
   const osType = useOsType();
 
   const bindings = getSetting("bindings") || {};
 
-  // Handle cancellation
-  const cancelRecording = useCallback(async () => {
-    if (!isRecording) return;
-
-    // Stop listening for backend events
+  const clearListen = () => {
     if (unlistenRef.current) {
       unlistenRef.current();
       unlistenRef.current = null;
     }
+  };
 
-    // Stop backend recording
-    await commands.stopHandyKeysRecording().catch(console.error);
-
-    // Restore original binding
-    if (originalBinding) {
-      try {
-        await updateBinding(shortcutId, originalBinding);
-      } catch (error) {
-        console.error("Failed to restore original binding:", error);
-        toast.error(t("settings.general.shortcut.errors.restore"));
-      }
-    }
-
+  const resetLocalRecordingState = () => {
+    isRecordingRef.current = false;
     setIsRecording(false);
     setCurrentKeys("");
     currentKeysRef.current = "";
     keyedShortcutRef.current = "";
     modifierOnlyShortcutRef.current = "";
+    originalBindingRef.current = "";
     setOriginalBinding("");
-  }, [isRecording, originalBinding, shortcutId, updateBinding, t]);
+  };
 
-  // Set up event listener for handy-keys events
+  const stopBackendRecording = async () => {
+    await commands.stopHandyKeysRecording().catch(console.error);
+  };
+
+  const restoreOriginalBinding = async () => {
+    try {
+      await updateBinding(shortcutId, originalBindingRef.current);
+    } catch (error) {
+      console.error("Failed to restore original binding:", error);
+      toast.error(t("settings.general.shortcut.errors.restore"));
+    }
+  };
+
+  const cancelRecording = useCallback(async () => {
+    if (!isRecordingRef.current) return;
+
+    clearListen();
+    await stopBackendRecording();
+    await restoreOriginalBinding();
+    resetLocalRecordingState();
+  }, [shortcutId, updateBinding, t]);
+
+  const commitAndStop = async (keysToCommit: string) => {
+    try {
+      await updateBinding(shortcutId, keysToCommit);
+    } catch (error) {
+      console.error("Failed to change binding:", error);
+      toast.error(
+        t("settings.general.shortcut.errors.set", {
+          error: String(error),
+        }),
+      );
+      await restoreOriginalBinding();
+    }
+
+    clearListen();
+    await stopBackendRecording();
+    resetLocalRecordingState();
+  };
+
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  useEffect(() => {
+    originalBindingRef.current = originalBinding;
+  }, [originalBinding]);
+
+  // Unmount: drop the event listener, and stop the global recorder only if
+  // this instance is the one currently capturing.
+  useEffect(() => {
+    return () => {
+      clearListen();
+      if (isRecordingRef.current) {
+        void commands.stopHandyKeysRecording().catch(console.error);
+      }
+    };
+  }, []);
+
+  // Handle click outside
   useEffect(() => {
     if (!isRecording) return;
 
-    let cleanup = false;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        shortcutRef.current &&
+        !shortcutRef.current.contains(e.target as Node)
+      ) {
+        void cancelRecording();
+      }
+    };
 
-    const setupListener = async () => {
-      // Listen for key events from backend
-      const commitAndStop = async (keysToCommit: string) => {
-        try {
-          await updateBinding(shortcutId, keysToCommit);
-        } catch (error) {
-          console.error("Failed to change binding:", error);
-          toast.error(
-            t("settings.general.shortcut.errors.set", {
-              error: String(error),
-            }),
-          );
+    window.addEventListener("click", handleClickOutside);
+    return () => window.removeEventListener("click", handleClickOutside);
+  }, [isRecording, cancelRecording]);
 
-          // Reset to original binding on error
-          if (originalBinding) {
-            try {
-              await updateBinding(shortcutId, originalBinding);
-            } catch (resetError) {
-              console.error("Failed to reset binding:", resetError);
-              toast.error(t("settings.general.shortcut.errors.reset"));
-            }
-          }
-        }
+  const startRecording = async () => {
+    if (isRecordingRef.current || disabled) return;
 
-        // Stop recording
-        if (unlistenRef.current) {
-          unlistenRef.current();
-          unlistenRef.current = null;
-        }
-        await commands.stopHandyKeysRecording().catch(console.error);
-        setIsRecording(false);
-        setCurrentKeys("");
-        currentKeysRef.current = "";
-        keyedShortcutRef.current = "";
-        modifierOnlyShortcutRef.current = "";
-        setOriginalBinding("");
-      };
+    const storedBinding = bindings[shortcutId]?.current_binding || "";
+    originalBindingRef.current = storedBinding;
+    setOriginalBinding(storedBinding);
 
+    try {
+      // Listen before starting the backend recorder so the first key events
+      // cannot be dropped. The ref is set first so those events are accepted.
+      isRecordingRef.current = true;
       const unlisten = await listen<HandyKeysEvent>(
         "handy-keys-event",
         async (event) => {
-          if (cleanup) return;
+          if (!isRecordingRef.current) return;
 
           const { hotkey_string, is_key_down, key, modifiers } = event.payload;
 
           if (is_key_down && hotkey_string) {
-            // Update both state (for display) and refs (for release handler)
             if (key) {
               keyedShortcutRef.current = hotkey_string;
             } else {
@@ -144,11 +169,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
             currentKeysRef.current = hotkey_string;
             setCurrentKeys(hotkey_string);
           } else if (!is_key_down && key) {
-            // The main key was released — commit the keyed combo. The release
-            // event's hotkey_string still contains the key, so it works even
-            // if the key-down was somehow missed. Never fall back to a
-            // modifier-only capture here: that's how bindings used to get
-            // silently overwritten with just the modifier (issue #1578).
             const keysToCommit = keyedShortcutRef.current || hotkey_string;
             if (keysToCommit) {
               await commitAndStop(keysToCommit);
@@ -160,67 +180,18 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
             !keyedShortcutRef.current &&
             modifierOnlyShortcutRef.current
           ) {
-            // Every modifier released without a main key ever going down —
-            // commit as a modifier-only shortcut
             await commitAndStop(modifierOnlyShortcutRef.current);
           }
         },
       );
-
       unlistenRef.current = unlisten;
-    };
 
-    setupListener();
-
-    return () => {
-      cleanup = true;
-      if (unlistenRef.current) {
-        unlistenRef.current();
-        unlistenRef.current = null;
-      }
-      // Stop backend recording on unmount to prevent orphaned recording loops
-      commands.stopHandyKeysRecording().catch(console.error);
-    };
-  }, [
-    isRecording,
-    shortcutId,
-    originalBinding,
-    updateBinding,
-    cancelRecording,
-    t,
-  ]);
-
-  // Handle click outside
-  useEffect(() => {
-    if (!isRecording) return;
-
-    const handleClickOutside = (e: MouseEvent) => {
-      if (
-        shortcutRef.current &&
-        !shortcutRef.current.contains(e.target as Node)
-      ) {
-        cancelRecording();
-      }
-    };
-
-    window.addEventListener("click", handleClickOutside);
-    return () => window.removeEventListener("click", handleClickOutside);
-  }, [isRecording, cancelRecording]);
-
-  // Start recording a new shortcut
-  const startRecording = async () => {
-    if (isRecording) return;
-
-    // Store the original binding to restore if canceled
-    setOriginalBinding(bindings[shortcutId]?.current_binding || "");
-
-    // Start backend recording. The backend refuses while macOS Secure Input
-    // is active (the recorder's listener would receive no key events and
-    // capture just the modifier) — it also flips the warning banner on, so
-    // the toast points at a visible explanation.
-    try {
       const result = await commands.startHandyKeysRecording(shortcutId);
       if (result.status === "error") {
+        isRecordingRef.current = false;
+        clearListen();
+        originalBindingRef.current = "";
+        setOriginalBinding("");
         if (String(result.error).includes("secure-input-active")) {
           toast.error(t("secureInput.recorderBlocked"), {
             action: {
@@ -237,12 +208,18 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
         }
         return;
       }
+
+      isRecordingRef.current = true;
       setIsRecording(true);
       setCurrentKeys("");
       currentKeysRef.current = "";
       keyedShortcutRef.current = "";
       modifierOnlyShortcutRef.current = "";
     } catch (error) {
+      isRecordingRef.current = false;
+      clearListen();
+      originalBindingRef.current = "";
+      setOriginalBinding("");
       console.error("Failed to start recording:", error);
       toast.error(
         t("settings.general.shortcut.errors.set", { error: String(error) }),
@@ -250,13 +227,16 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     }
   };
 
-  // Format the current shortcut keys being recorded
   const formatCurrentKeys = (): string => {
     if (!currentKeys) return t("settings.general.shortcut.pressKeys");
     return formatKeyCombination(currentKeys, osType);
   };
 
-  // If still loading, show loading state
+  const formatBoundKeys = (bindingValue: string): string => {
+    const formatted = formatKeyCombination(bindingValue, osType);
+    return formatted || t("settings.general.shortcut.unbound");
+  };
+
   if (isLoading) {
     return (
       <SettingContainer
@@ -272,7 +252,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     );
   }
 
-  // If no bindings are loaded, show empty state
   if (Object.keys(bindings).length === 0) {
     return (
       <SettingContainer
@@ -304,7 +283,6 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     );
   }
 
-  // Get translated name and description for the binding
   const translatedName = t(
     `settings.general.shortcut.bindings.${shortcutId}.name`,
     binding.name,
@@ -334,9 +312,11 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
         ) : (
           <div
             className="px-2 py-1 text-sm font-semibold bg-mid-gray/10 border border-mid-gray/80 hover:bg-logo-primary/10 rounded-md cursor-pointer hover:border-logo-primary"
-            onClick={startRecording}
+            onClick={() => {
+              void startRecording();
+            }}
           >
-            {formatKeyCombination(binding.current_binding, osType)}
+            {formatBoundKeys(binding.current_binding)}
           </div>
         )}
         <ResetButton

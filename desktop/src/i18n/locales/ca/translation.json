@@ -167,6 +167,7 @@
         "none": "No hi ha cap drecera configurada",
         "notFound": "No s'ha trobat la drecera",
         "pressKeys": "Premeu les tecles...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Drecera de transcripció",

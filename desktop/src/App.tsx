@@ -255,12 +255,21 @@ function App() {
               </div>
             )}
             {(Object.keys(SECTIONS_CONFIG) as SidebarSection[]).map((id) => {
+              const isActive = currentSection === id;
+              // Keep history and meetings mounted so list/recording UI state
+              // survives section switches. Other sections unmount when hidden
+              // so settings and quick notes cannot both own the global
+              // shortcut recorder at the same time.
+              const keepMounted = id === "history" || id === "meetings";
+              if (!isActive && !keepMounted) {
+                return null;
+              }
               const Section =
                 id === "history" ? null : SECTIONS_CONFIG[id].component;
               return (
                 <div
                   key={id}
-                  hidden={currentSection !== id}
+                  hidden={!isActive}
                   className={
                     id === "meetings"
                       ? "qs-meeting-section"

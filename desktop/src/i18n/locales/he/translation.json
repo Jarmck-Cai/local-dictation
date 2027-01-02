@@ -167,6 +167,7 @@
         "none": "לא הוגדרו קיצורי מקשים",
         "notFound": "קיצור הדרך לא נמצא",
         "pressKeys": "לחץ על המקשים...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "קיצור מקשים לתמלול",

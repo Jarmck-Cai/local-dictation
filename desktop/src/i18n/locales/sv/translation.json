@@ -167,6 +167,7 @@
         "none": "Inga kortkommandon konfigurerade",
         "notFound": "Kortkommando hittades inte",
         "pressKeys": "Tryck på tangenter...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Kortkommando för transkribering",

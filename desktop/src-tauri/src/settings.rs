@@ -999,9 +999,9 @@ pub fn get_default_settings() -> AppSettings {
         ShortcutBinding {
             id: "quick_note".to_string(),
             name: "Quick Note".to_string(),
-            description: "Hold to record a Quick Note. Unbound by default; clearing the shortcut disables the global hotkey.".to_string(),
-            default_binding: String::new(),
-            current_binding: String::new(),
+            description: "Hold to record a Quick Note. F9 by default; clearing the shortcut disables the global hotkey.".to_string(),
+            default_binding: "f9".to_string(),
+            current_binding: "f9".to_string(),
         },
     );
 
@@ -1138,6 +1138,10 @@ pub fn get_settings(app: &AppHandle) -> AppSettings {
         // Preserve stored user choices, adding only bindings introduced later.
         if binding_defaults::merge_missing(&mut settings.bindings, get_default_settings().bindings)
         {
+            updated = true;
+        }
+
+        if migrate_quick_note_default_f9(&mut settings) {
             updated = true;
         }
 
@@ -1335,9 +1339,39 @@ pub fn get_bindings(app: &AppHandle) -> HashMap<String, ShortcutBinding> {
     settings.bindings
 }
 
+/// Upgrade stored Quick Note bindings that still use the old empty default.
+/// Custom non-empty shortcuts are left unchanged. An empty current binding is
+/// filled with F9 only when the stored default was also empty, matching
+/// machines that never successfully recorded a Quick Note shortcut.
+pub(crate) fn migrate_quick_note_default_f9(settings: &mut AppSettings) -> bool {
+    let Some(binding) = settings.bindings.get_mut("quick_note") else {
+        return false;
+    };
+    if !binding.default_binding.trim().is_empty() {
+        return false;
+    }
+
+    binding.default_binding = "f9".to_string();
+    if binding.current_binding.trim().is_empty() {
+        binding.current_binding = "f9".to_string();
+    }
+    true
+}
+
 #[cfg(test)]
 pub(crate) fn merge_missing_bindings_for_test(stored: &mut HashMap<String, ShortcutBinding>) {
     let _ = binding_defaults::merge_missing(stored, get_default_settings().bindings);
+}
+
+#[cfg(test)]
+pub(crate) fn migrate_quick_note_bindings_for_test(
+    stored: &mut HashMap<String, ShortcutBinding>,
+) -> bool {
+    let mut settings = get_default_settings();
+    settings.bindings = stored.clone();
+    let updated = migrate_quick_note_default_f9(&mut settings);
+    *stored = settings.bindings;
+    updated
 }
 
 pub fn get_stored_binding(settings: &AppSettings, id: &str) -> Result<ShortcutBinding, String> {
@@ -1837,6 +1871,20 @@ mod tests {
             settings.transcribe_gpu_device.as_deref(),
             Some("[\"vulkan\",\"id\",\"0000:01:00.0\"]")
         );
+    }
+
+    #[test]
+    fn migrate_quick_note_empty_default_to_f9() {
+        let mut settings = get_default_settings();
+        {
+            let binding = settings.bindings.get_mut("quick_note").unwrap();
+            binding.default_binding.clear();
+            binding.current_binding.clear();
+        }
+        assert!(migrate_quick_note_default_f9(&mut settings));
+        assert_eq!(settings.bindings["quick_note"].default_binding, "f9");
+        assert_eq!(settings.bindings["quick_note"].current_binding, "f9");
+        assert!(!migrate_quick_note_default_f9(&mut settings));
     }
 
     #[test]

@@ -187,6 +187,7 @@
         "none": "未配置快捷键",
         "notFound": "未找到快捷键",
         "pressKeys": "请按键...",
+        "unbound": "未绑定",
         "bindings": {
           "transcribe": {
             "name": "按住说话",
@@ -214,7 +215,7 @@
           },
           "quick_note": {
             "name": "随手记",
-            "description": "默认未绑定。按住录音，松开后保存原音并在后台转录整理。清空快捷键即关闭全局键。"
+            "description": "默认 F9。按住录音，松开后保存原音并在后台转录整理。清空快捷键即关闭全局键。"
           }
         },
         "errors": {

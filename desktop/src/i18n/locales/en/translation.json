@@ -167,6 +167,7 @@
         "none": "No shortcuts configured",
         "notFound": "Shortcut not found",
         "pressKeys": "Press keys...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Hold to speak",
@@ -194,7 +195,7 @@
           },
           "quick_note": {
             "name": "Quick Note",
-            "description": "Unbound by default. Hold to record, then release to save the original audio and process it in the background. Clear the shortcut to disable the global hotkey."
+            "description": "F9 by default. Hold to record, then release to save the original audio and process it in the background. Clear the shortcut to disable the global hotkey."
           }
         },
         "errors": {

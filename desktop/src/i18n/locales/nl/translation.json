@@ -167,6 +167,7 @@
         "none": "Geen sneltoetsen geconfigureerd",
         "notFound": "Sneltoets niet gevonden",
         "pressKeys": "Druk op toetsen...",
+        "unbound": "Not set",
         "bindings": {
           "transcribe": {
             "name": "Sneltoets voor dicteren",
