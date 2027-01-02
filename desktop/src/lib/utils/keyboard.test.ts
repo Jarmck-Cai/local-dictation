@@ -29,5 +29,8 @@ assert.equal(
   getKeyName(keyboardEvent({ code: "AudioVolumeUp" })),
   "audiovolumeup",
 );
+assert.equal(formatKeyCombination("ctrl_right", "windows"), "Right Ctrl");
+assert.equal(formatKeyCombination("mousex1", "windows"), "Mouse 4");
+assert.equal(formatKeyCombination("playpause", "windows"), "Play/Pause");
 
 console.log("keyboard: all assertions passed");

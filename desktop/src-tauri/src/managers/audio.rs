@@ -281,6 +281,23 @@ impl RecordingReadiness {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+
+    /// Non-blocking check: `None` while still waiting for the first samples.
+    pub fn poll(&self) -> Option<bool> {
+        match self.receiver.try_recv() {
+            Ok(()) => Some(true),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(false),
+        }
+    }
+}
+
+/// Binding id under which Quick Note owns the shared recorder. Dictation
+/// cancellation and live device switches must leave that capture alone.
+pub const QUICK_NOTE_CAPTURE_ID: &str = "quick_note";
+
+fn owned_by_quick_note(state: &RecordingState) -> bool {
+    matches!(state, RecordingState::Recording { binding_id } if binding_id == QUICK_NOTE_CAPTURE_ID)
 }
 
 #[derive(Clone)]
@@ -841,6 +858,11 @@ impl AudioRecordingManager {
     }
 
     pub fn update_selected_device(&self) -> Result<(), anyhow::Error> {
+        let state = self.state.lock().unwrap();
+        if owned_by_quick_note(&state) {
+            return Err(anyhow::anyhow!("quick_note_recording_active"));
+        }
+        drop(state);
         // Device settings changed; re-enumerate the device and restart capture.
         self.invalidate_device_cache();
         let was_open = *self.is_open.lock().unwrap();
@@ -1000,7 +1022,9 @@ impl AudioRecordingManager {
                     }
                 }
 
-                if self.was_cancelled_since(cancel_generation) {
+                if binding_id != QUICK_NOTE_CAPTURE_ID
+                    && self.was_cancelled_since(cancel_generation)
+                {
                     debug!("Recording stop cancelled; discarding captured samples");
                     return None;
                 }
@@ -1065,6 +1089,20 @@ impl AudioRecordingManager {
         }
     }
 
+    pub fn is_quick_note_capture(&self) -> bool {
+        owned_by_quick_note(&self.state.lock().unwrap())
+    }
+
+    /// Cancel a dictation recording. Returns false, touching nothing, when
+    /// Quick Note owns the recorder.
+    pub fn cancel_dictation_recording(&self) -> bool {
+        if self.is_quick_note_capture() {
+            return false;
+        }
+        self.cancel_recording();
+        true
+    }
+
     /// Cancel any ongoing recording without returning audio samples
     pub fn cancel_recording(&self) {
         self.invalidate_recording_readiness();
@@ -1106,5 +1144,21 @@ impl AudioRecordingManager {
                 self.remove_mute();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod quick_note_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn only_quick_note_capture_is_spared() {
+        let recording = |id: &str| RecordingState::Recording {
+            binding_id: id.into(),
+        };
+        assert!(owned_by_quick_note(&recording(QUICK_NOTE_CAPTURE_ID)));
+        assert!(!owned_by_quick_note(&recording("transcribe")));
+        assert!(!owned_by_quick_note(&RecordingState::Idle));
+        assert!(!owned_by_quick_note(&RecordingState::Stopping));
     }
 }

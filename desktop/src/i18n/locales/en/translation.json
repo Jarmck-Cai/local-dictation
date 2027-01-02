@@ -1,5 +1,6 @@
 {
   "tray": {
+    "stopQuickNote": "Stop and save Quick Note",
     "settings": "Settings...",
     "checkUpdates": "Check for Updates...",
     "copyLastTranscript": "Copy Last Transcript",
@@ -194,11 +195,16 @@
             "description": "Ctrl+Shift+F9 by default. Focus the input, press and release to paste the latest final text. Restores supported clipboard content; unsupported content may be replaced. No recognition, cleanup or sending."
           },
           "quick_note": {
-            "name": "Quick Note",
-            "description": "F9 by default. Hold to record, then release to save the original audio and process it in the background. Clear the shortcut to disable the global hotkey."
+            "name": "Quick Note (hold)",
+            "description": "F9 by default. Hold to record and release to save. Clear it to turn this hotkey off."
+          },
+          "quick_note_toggle": {
+            "name": "Quick Note (toggle)",
+            "description": "Press once to start recording and again to stop and save. Unbound by default. For remapping tools, pick a key from F13 to F24."
           }
         },
         "errors": {
+          "conflict": "This shortcut conflicts with \"{{name}}\". Choose another one.",
           "restore": "Failed to restore original shortcut",
           "set": "Failed to set shortcut: {{error}}",
           "reset": "Failed to reset shortcut to original value"

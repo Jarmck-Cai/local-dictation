@@ -21,7 +21,6 @@ import type { ModelStateEvent, RecordingErrorEvent } from "./lib/types/events";
 import { getLanguageDirection, initializeRTL } from "@/lib/utils/rtl";
 import { DictationDataProvider } from "./hooks/DictationData";
 import { DictationStatus } from "./components/settings/DictationStatus";
-import { QuickNotes } from "./components/quick-notes/QuickNotes";
 import { pasteErrorCode } from "./lib/dictationState";
 
 function App() {
@@ -278,11 +277,7 @@ function App() {
                         : undefined
                   }
                 >
-                  {id === "quickNotes" ? (
-                    <QuickNotes
-                      onOpenSettings={() => setCurrentSection("general")}
-                    />
-                  ) : Section ? (
+                  {Section ? (
                     <Section />
                   ) : (
                     <SECTIONS_CONFIG.history.component

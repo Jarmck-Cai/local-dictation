@@ -69,9 +69,6 @@
 .qs-quick-hold-button[data-active="true"] {
   background: color-mix(in srgb, var(--color-logo-primary) 22%, transparent);
 }
-.qs-quick-hold-button:disabled {
-  opacity: 0.55;
-}
 .qs-quick-alert {
   padding: 10px 12px;
   border-radius: 8px;
@@ -164,4 +161,40 @@
 .qs-quick-shortcut {
   display: grid;
   gap: 8px;
+}
+.qs-quick-key {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--qs-border);
+  background: var(--qs-soft);
+  font-size: 12px;
+  font-weight: 500;
+}
+.qs-quick-shortcut-panel {
+  border: 1px solid var(--qs-border);
+  border-radius: 10px;
+}
+.qs-quick-shortcut-panel > * + * {
+  border-top: 1px solid var(--qs-border);
+}
+.qs-quick-live {
+  display: grid;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--qs-border);
+  background: color-mix(in srgb, var(--color-logo-primary) 22%, transparent);
+}
+.qs-quick-notes > .qs-quick-live {
+  margin-bottom: 14px;
+}
+.qs-quick-live-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.qs-quick-live-label {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }

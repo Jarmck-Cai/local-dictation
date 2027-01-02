@@ -12,8 +12,15 @@ import type {
   StreamWorkKind,
 } from "@/bindings";
 import {
+  CAPTURE_HINT_MS,
+  captureElapsedMs,
+  captureHintKey,
+  endReasonKey,
   formatQuickNoteDuration,
+  isCaptureActive,
+  isNewerCaptureStatus,
   overlayAutoHideMs,
+  overlayLabelKey,
   overlayVisibleForPhase,
   QUICK_NOTE_CAPTURE_EVENT,
 } from "@/lib/quickNotes";
@@ -93,10 +100,12 @@ const RecordingOverlay: React.FC = () => {
   const [quickNote, setQuickNote] = useState<QuickNoteCaptureStatus | null>(
     null,
   );
-  const [quickNoteElapsedMs, setQuickNoteElapsedMs] = useState(0);
+  const [quickNoteNow, setQuickNoteNow] = useState(() => Date.now());
+  const [quickNoteHint, setQuickNoteHint] = useState<string | null>(null);
   const quickNoteVisibleRef = useRef(false);
-  const quickNoteStartedAt = useRef<number | null>(null);
+  const quickNoteLatest = useRef<QuickNoteCaptureStatus | null>(null);
   const quickNoteHideTimer = useRef<number>();
+  const quickNoteHintTimer = useRef<number>();
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
   const captureGenerationRef = useRef(0);
@@ -206,37 +215,54 @@ const RecordingOverlay: React.FC = () => {
         },
       );
 
-      const unlistenQuickNote = await listen<QuickNoteCaptureStatus>(
-        QUICK_NOTE_CAPTURE_EVENT,
-        (event) => {
-          if (disposed) return;
-          const payload = event.payload;
-          window.clearTimeout(quickNoteHideTimer.current);
-          if (!overlayVisibleForPhase(payload.phase)) {
+      const showQuickNote = (payload: QuickNoteCaptureStatus) => {
+        if (disposed) return;
+        if (!isNewerCaptureStatus(quickNoteLatest.current, payload)) return;
+        quickNoteLatest.current = payload;
+        window.clearTimeout(quickNoteHideTimer.current);
+        const hint = captureHintKey(payload.hint);
+        if (hint || payload.phase !== "recording") {
+          window.clearTimeout(quickNoteHintTimer.current);
+          setQuickNoteHint(hint);
+          if (hint) {
+            quickNoteHintTimer.current = window.setTimeout(
+              () => setQuickNoteHint(null),
+              CAPTURE_HINT_MS,
+            );
+          }
+        }
+        if (!overlayVisibleForPhase(payload.phase)) {
+          quickNoteVisibleRef.current = false;
+          setQuickNote(null);
+          setIsVisible(false);
+          return;
+        }
+        setQuickNoteNow(Date.now());
+        quickNoteVisibleRef.current = true;
+        setQuickNote(payload);
+        setIsVisible(true);
+        if (!hint) void syncLanguageFromSettings();
+        const hideAfter = overlayAutoHideMs(payload.phase, payload.end_reason);
+        if (hideAfter !== null) {
+          quickNoteHideTimer.current = window.setTimeout(() => {
             quickNoteVisibleRef.current = false;
             setQuickNote(null);
             setIsVisible(false);
-            quickNoteStartedAt.current = null;
-            return;
-          }
-          if (payload.phase === "recording") {
-            quickNoteStartedAt.current = Date.now();
-            setQuickNoteElapsedMs(payload.duration_ms ?? 0);
-          }
-          quickNoteVisibleRef.current = true;
-          setQuickNote(payload);
-          setIsVisible(true);
-          void syncLanguageFromSettings();
-          const hideAfter = overlayAutoHideMs(payload.phase);
-          if (hideAfter !== null) {
-            quickNoteHideTimer.current = window.setTimeout(() => {
-              quickNoteVisibleRef.current = false;
-              setQuickNote(null);
-              setIsVisible(false);
-            }, hideAfter);
-          }
-        },
+          }, hideAfter);
+        }
+      };
+
+      const unlistenQuickNote = await listen<QuickNoteCaptureStatus>(
+        QUICK_NOTE_CAPTURE_EVENT,
+        (event) => showQuickNote(event.payload),
       );
+      void commands
+        .quickNoteGetCaptureStatus()
+        .then((result) => {
+          if (result.status === "ok" && isCaptureActive(result.data.phase))
+            showQuickNote(result.data);
+        })
+        .catch(console.error);
 
       const unlistenShortcutPaste = await listen<{ outcome?: string }>(
         "dictation-manual-paste",
@@ -268,6 +294,7 @@ const RecordingOverlay: React.FC = () => {
     return () => {
       disposed = true;
       window.clearTimeout(quickNoteHideTimer.current);
+      window.clearTimeout(quickNoteHintTimer.current);
       copyController.hide();
       cleanup?.();
     };
@@ -275,10 +302,7 @@ const RecordingOverlay: React.FC = () => {
 
   useEffect(() => {
     if (quickNote?.phase !== "recording") return;
-    const id = window.setInterval(() => {
-      const started = quickNoteStartedAt.current;
-      if (started) setQuickNoteElapsedMs(Date.now() - started);
-    }, 250);
+    const id = window.setInterval(() => setQuickNoteNow(Date.now()), 250);
     return () => window.clearInterval(id);
   }, [quickNote?.phase]);
 
@@ -308,25 +332,23 @@ const RecordingOverlay: React.FC = () => {
   if (!isVisible) return null;
 
   if (quickNote && overlayVisibleForPhase(quickNote.phase)) {
-    const time = formatQuickNoteDuration(quickNoteElapsedMs);
-    const label =
-      quickNote.phase === "preparing"
-        ? t("overlay.quickNotePreparing")
-        : quickNote.phase === "recording"
-          ? t("overlay.quickNoteRecording", { time })
-          : quickNote.phase === "saved"
-            ? t("overlay.quickNoteSaved")
-            : quickNote.phase === "busy"
-              ? t("overlay.quickNoteBusy")
-              : t("overlay.quickNoteError");
+    const time = formatQuickNoteDuration(
+      captureElapsedMs(quickNote, quickNoteNow),
+    );
+    const reasonKey = endReasonKey(quickNote.end_reason);
+    const label = t(overlayLabelKey(quickNote, quickNoteHint), {
+      time,
+      reason: reasonKey ? t(reasonKey) : "",
+    });
     const working = quickNote.phase !== "recording";
+    const live = isCaptureActive(quickNote.phase);
     return (
       <div
         dir={direction}
         className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
       >
         <div
-          className={`scard compact quick-note ${working ? "cworking" : ""}`}
+          className={`scard compact quick-note ${working ? "cworking" : ""} ${live ? "live" : ""}`}
         >
           <div className="sbase">
             <div className="sbase-l">
@@ -334,8 +356,27 @@ const RecordingOverlay: React.FC = () => {
                 className={`sdot ${quickNote.phase === "recording" ? "ready" : "arming"}`}
               />
             </div>
-            <span className="swork-label">{label}</span>
-            <div className="sbase-r" />
+            <span
+              className="swork-label"
+              title={quickNoteHint ? t(quickNoteHint) : undefined}
+            >
+              {label}
+            </span>
+            <div className="sbase-r">
+              {live && (
+                <button
+                  type="button"
+                  className="quick-note-stop"
+                  disabled={quickNote.phase === "saving"}
+                  onClick={() => void commands.quickNoteStopRecording()}
+                >
+                  <svg viewBox="0 0 10 10" aria-hidden="true">
+                    <rect width="10" height="10" rx="2" fill="currentColor" />
+                  </svg>
+                  {t("quickNotes.overlay.stop")}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </div>

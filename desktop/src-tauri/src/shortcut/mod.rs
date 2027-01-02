@@ -9,6 +9,7 @@
 //! The active implementation is determined by the `keyboard_implementation`
 //! setting and can be changed at runtime.
 
+mod capture_conflicts;
 mod handler;
 pub mod handy_keys;
 mod registration_lifecycle;
@@ -180,9 +181,9 @@ pub fn change_binding(
     id: String,
     binding: String,
 ) -> Result<BindingResponse, String> {
-    // Quick Note defaults to F9; clearing it disables the global hotkey.
+    // Clearing a Quick Note shortcut disables that global hotkey.
     // Every other shortcut still requires a value.
-    if binding.trim().is_empty() && id != "quick_note" {
+    if binding.trim().is_empty() && !capture_conflicts::is_quick_note(&id) {
         return Err("Binding cannot be empty".to_string());
     }
 
@@ -218,6 +219,24 @@ pub fn change_binding(
     // Validate before touching any existing registration, including cancel.
     if !binding.trim().is_empty() {
         validate_shortcut_for_implementation(&binding, settings.keyboard_implementation)?;
+        // Re-applying the stored value (cancel or rollback in the recorder)
+        // must keep working even if an older conflict exists.
+        let inactive =
+            |other: &str| other == "transcribe_with_post_process" && !settings.post_process_enabled;
+        if binding != binding_to_modify.current_binding && !inactive(&id) {
+            let others = settings
+                .bindings
+                .iter()
+                .filter(|(other, _)| !inactive(other))
+                .map(|(other, stored)| (other.as_str(), stored.current_binding.as_str()));
+            if let Some(other) = capture_conflicts::find_conflict(&id, &binding, others) {
+                return Ok(BindingResponse {
+                    success: false,
+                    binding: None,
+                    error: Some(format!("{}{other}", capture_conflicts::CONFLICT_PREFIX)),
+                });
+            }
+        }
     }
     let mut updated_binding = binding_to_modify.clone();
     updated_binding.current_binding = binding;
@@ -327,6 +346,11 @@ pub fn change_binding(
     if id == "cancel" {
         schedule_cancel_reconcile(&app);
     }
+    if capture_conflicts::is_quick_note(&id)
+        && binding_to_modify.current_binding != updated_binding.current_binding
+    {
+        crate::quick_note::shortcuts_reset(&app);
+    }
     crate::secure_input::reconcile_fallback(&app);
     Ok(BindingResponse {
         success: true,
@@ -348,6 +372,7 @@ pub fn reset_binding(app: AppHandle, id: String) -> Result<BindingResponse, Stri
 /// by the recording lifecycle.
 pub fn suspend_all_shortcuts(app: &AppHandle) {
     SHORTCUTS_SUSPENDED.store(true, Ordering::SeqCst);
+    crate::quick_note::shortcuts_reset(&app);
     for (id, binding) in settings::get_bindings(app) {
         if id == "cancel" {
             continue;
@@ -528,6 +553,7 @@ fn parse_keyboard_implementation(s: &str) -> KeyboardImplementation {
 
 /// Unregister all shortcuts for the current implementation
 fn unregister_all_shortcuts(app: &AppHandle, implementation: KeyboardImplementation) {
+    crate::quick_note::shortcuts_reset(app);
     let bindings = settings::get_bindings(app);
 
     for (id, binding) in bindings {

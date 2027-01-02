@@ -215,6 +215,9 @@ pub async fn get_available_microphones() -> Result<Vec<AudioDevice>, String> {
 #[tauri::command]
 #[specta::specta]
 pub async fn set_selected_microphone(app: AppHandle, device_name: String) -> Result<(), String> {
+    if crate::quick_note::is_capturing(&app) {
+        return Err("quick_note_recording_active".into());
+    }
     let mut settings = get_settings(&app);
     settings.selected_microphone = if device_name == "default" {
         None

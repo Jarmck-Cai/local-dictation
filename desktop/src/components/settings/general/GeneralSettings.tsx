@@ -15,6 +15,7 @@ import {
 } from "../CloudGatewaySettings";
 import { AutostartToggle } from "../AutostartToggle";
 import { ManualPasteShortcut } from "../ManualPasteShortcut";
+import { QuickNoteShortcuts } from "../QuickNoteShortcuts";
 import { ClipboardHandlingSetting } from "../ClipboardHandling";
 import { PasteMethodSetting } from "../PasteMethod";
 import { AppLanguageSelector } from "../AppLanguageSelector";
@@ -43,7 +44,7 @@ export const GeneralSettings = () => {
         <ShortcutInput shortcutId="copy_latest_result" grouped />
         <ManualPasteShortcut />
         <ShortcutInput shortcutId="toggle_cloud" grouped />
-        <ShortcutInput shortcutId="quick_note" grouped />
+        <QuickNoteShortcuts />
       </SettingsGroup>
       <SettingsGroup title={t("dictation.preferencesTitle")}>
         <MuteWhileRecording grouped />

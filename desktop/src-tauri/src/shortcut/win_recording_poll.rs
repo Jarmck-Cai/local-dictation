@@ -58,6 +58,21 @@ pub const WATCHED_VKS: &[u16] = &[
     0xDD, // OEM_6 ]
     0xDE, // OEM_7 '
     0xE2, // OEM_102
+    // Keys commonly emitted by remapping and macro tools.
+    0x03, // Cancel / Ctrl+Pause
+    0x04, // Middle mouse
+    0x05, // XButton1
+    0x06, // XButton2
+    0x13, // Pause
+    0x14, // CapsLock
+    0x2C, // PrintScreen
+    0x5D, // Apps
+    0x90, // NumLock
+    0x91, // ScrollLock
+    0xB0, // Media next
+    0xB1, // Media previous
+    0xB2, // Media stop
+    0xB3, // Media play/pause
 ];
 
 pub const VK_LWIN: u16 = 0x5B;
@@ -189,6 +204,19 @@ pub fn map_vk(vk: u16) -> Option<MappedVk> {
         0xDD => Some(MappedVk::Key(Key::RightBracket)),
         0xDE => Some(MappedVk::Key(Key::Quote)),
         0xE2 => Some(MappedVk::Key(Key::Section)),
+        0x03 | 0x13 => Some(MappedVk::Key(Key::Pause)),
+        0x04 => Some(MappedVk::Key(Key::MouseMiddle)),
+        0x05 => Some(MappedVk::Key(Key::MouseX1)),
+        0x06 => Some(MappedVk::Key(Key::MouseX2)),
+        0x14 => Some(MappedVk::Key(Key::CapsLock)),
+        0x2C => Some(MappedVk::Key(Key::PrintScreen)),
+        0x5D => Some(MappedVk::Key(Key::ContextMenu)),
+        0x90 => Some(MappedVk::Key(Key::NumLock)),
+        0x91 => Some(MappedVk::Key(Key::ScrollLock)),
+        0xB0 => Some(MappedVk::Key(Key::NextTrack)),
+        0xB1 => Some(MappedVk::Key(Key::PrevTrack)),
+        0xB2 => Some(MappedVk::Key(Key::Stop)),
+        0xB3 => Some(MappedVk::Key(Key::PlayPause)),
         _ => None,
     }
 }
@@ -331,6 +359,37 @@ mod tests {
             .as_hotkey()
             .map(|hotkey| hotkey.to_handy_string())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn remapping_keys_are_watched_and_round_trip() {
+        for &vk in WATCHED_VKS {
+            assert!(map_vk(vk).is_some(), "{vk:#x} is watched but unmapped");
+        }
+        for (vk, key) in [
+            (0x03, Key::Pause),
+            (0x13, Key::Pause),
+            (0x14, Key::CapsLock),
+            (0x2C, Key::PrintScreen),
+            (0x5D, Key::ContextMenu),
+            (0x90, Key::NumLock),
+            (0x91, Key::ScrollLock),
+            (0xB0, Key::NextTrack),
+            (0xB1, Key::PrevTrack),
+            (0xB2, Key::Stop),
+            (0xB3, Key::PlayPause),
+            (0x04, Key::MouseMiddle),
+            (0x05, Key::MouseX1),
+            (0x06, Key::MouseX2),
+        ] {
+            assert!(WATCHED_VKS.contains(&vk));
+            let mut poller = RecordingPoller::new();
+            poller.begin_recording([]);
+            let events = poller.apply_sample(&down_set(&[vk]));
+            assert_eq!(events[0].key, Some(key));
+            let parsed: Hotkey = handy(&events[0]).parse().expect("round trip");
+            assert_eq!(parsed.key, Some(key));
+        }
     }
 
     #[test]

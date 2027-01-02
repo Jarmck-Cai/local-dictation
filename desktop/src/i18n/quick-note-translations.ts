@@ -3,11 +3,8 @@ export const quickNoteMessages = {
   en: {
     nav: "Quick notes",
     shortcutLabel: "Shortcut",
-    shortcutUnbound:
-      "No global shortcut yet. Hold the button below to record, or set a shortcut.",
-    shortcutBound: "Hold {{shortcut}} to record. Release to save.",
-    configureShortcut: "Set shortcut",
-    openShortcutSettings: "Shortcut settings",
+    shortcutUnbound: "No global shortcut is set.",
+    configureShortcut: "Set shortcuts",
     saveLocation: "Save location",
     currentPath: "Current folder",
     openFolder: "Open folder",
@@ -18,8 +15,7 @@ export const quickNoteMessages = {
     directoryFutureOnly:
       "This change applies only to later recordings. Existing notes stay in their current folders.",
     directorySyncHint:
-      "This folder looks like a sync location. Audio and Markdown will sync together, and only later recordings use the new folder.",
-    directoryUnavailable: "The save folder is missing or not writable.",
+      "This looks like a synced folder. Both your audio recordings and note text will be uploaded and synced by that service.",
     holdToRecord: "Hold to record",
     holdHint: "Hold this button to record even if no global shortcut is set.",
     capture: {
@@ -33,6 +29,15 @@ export const quickNoteMessages = {
       recovery:
         "Could not write to the notes folder. The audio was kept in the recovery folder: {{path}}",
       empty: "No speech was captured.",
+      busyDictation: "Dictation is in progress. Try again when it finishes.",
+      busyMeeting:
+        "A meeting is recording. Finish it before recording a quick note.",
+      micFailed:
+        "Could not open the microphone. Check the input device and try again.",
+      noAudio: "The microphone sent no audio, so recording stopped.",
+      interruptedEmpty:
+        "Recording was interrupted before any speech was captured.",
+      startFailed: "Could not start recording. Try again.",
     },
     emptyList: "No quick notes yet. Hold the button above to record one.",
     untitled: "Untitled note",
@@ -58,6 +63,8 @@ export const quickNoteMessages = {
     openNoteFolder: "Open this note folder",
     retryTranscribe: "Retry transcription",
     retryCleanup: "Retry cleanup",
+    startTranscribe: "Start transcription",
+    awaitingStart: "Not transcribed yet.",
     retrying: "Retrying",
     retryStarted: "Retry started.",
     retryEditHint:
@@ -77,15 +84,68 @@ export const quickNoteMessages = {
       saved: "Recording saved · Transcribing",
       busy: "Quick note · Microphone busy",
       error: "Quick note · Save failed",
+      saving: "Quick note · Saving",
+      savedAfter: "Saved · {{reason}}",
+      limitSoon: "Auto-saving soon {{time}}",
+      ignored: "Already recording {{time}}",
+      busyDictation: "Quick note · Dictation in progress",
+      busyMeeting: "Quick note · Meeting recording",
+      micFailed: "Quick note · Microphone unavailable",
+      directoryMissing: "Quick note · Save folder missing",
+      interrupted: "Quick note · Recording interrupted",
+      stop: "Stop and save",
+    },
+    shortcutHold: "Hold {{shortcut}}",
+    shortcutToggle: "Toggle {{shortcut}}",
+    doneShortcut: "Done",
+    clearShortcut: "Clear",
+    presetLabel: "Key for remapping tools",
+    presetPlaceholder: "F13–F24",
+    directoryLocked: "The save folder can't be changed while recording.",
+    directoryForbiddenStored:
+      "Your saved folder is in an unsafe location. {{reason}} Choose another folder.",
+    stopAndSave: "Stop and save",
+    microphoneLocked:
+      "Finish the quick note recording before changing the microphone.",
+    limitSoon:
+      "Less than 30 seconds left. Recording stops and saves at 10 minutes.",
+    hints: {
+      other_shortcut_ignored: "Already recording. That shortcut was ignored.",
+      dictation_ignored: "Quick note is recording. Dictation is unavailable.",
+      cancel_ignored: "Quick note is recording. Use Stop and save to finish.",
+    },
+    endReasons: {
+      max_duration: "Reached the 10-minute limit",
+      device_lost: "Microphone disconnected",
+      system_sleep: "Computer went to sleep",
+      no_audio: "No audio from the microphone",
+      app_exit: "The app was closed",
+    },
+    directoryErrors: {
+      quick_note_directory_app_data:
+        "App data and recording cache folders are cleaned automatically.",
+      quick_note_directory_install:
+        "The app's installation folder can't hold notes.",
+      quick_note_directory_temp:
+        "Temporary folders may be cleaned automatically.",
+      quick_note_directory_missing:
+        "The save folder can't be found. Reconnect the drive or choose another folder.",
+      quick_note_directory_not_directory: "Choose a folder, not a file.",
+      quick_note_directory_not_writable: "Can't write to this folder.",
+      quick_note_directory_link:
+        "Linked folders and some cloud-only folders aren't supported. Choose a regular local folder.",
+      quick_note_directory_locked:
+        "The save folder can't be changed while recording.",
+      quick_note_directory_not_absolute: "Choose a folder with a full path.",
+      quick_note_directory_invalid: "This folder path isn't valid.",
+      generic: "Could not use this folder.",
     },
   },
   zh: {
     nav: "随手记",
     shortcutLabel: "快捷键",
-    shortcutUnbound: "尚未绑定全局快捷键。可按住下方按钮录音，或先设置快捷键。",
-    shortcutBound: "按住 {{shortcut}} 录音，松开后保存。",
+    shortcutUnbound: "尚未绑定全局快捷键。",
     configureShortcut: "设置快捷键",
-    openShortcutSettings: "快捷键设置",
     saveLocation: "保存位置",
     currentPath: "当前目录",
     openFolder: "打开文件夹",
@@ -94,8 +154,7 @@ export const quickNoteMessages = {
     directoryUpdated: "保存位置已更新。之后的新录音会写入这个目录。",
     directoryFutureOnly: "更换目录只影响之后的新录音，已有笔记仍留在原目录。",
     directorySyncHint:
-      "这个目录看起来是同步盘。音频和 Markdown 都会同步，且只对之后的新录音生效。",
-    directoryUnavailable: "保存目录不存在或无法写入。",
+      "这个目录看起来是同步盘。录音音频和笔记文字都会被该服务上传并同步。",
     holdToRecord: "按住录音",
     holdHint: "未绑定全局快捷键时，也可以按住这里直接录音。",
     capture: {
@@ -108,6 +167,12 @@ export const quickNoteMessages = {
       saveFailed: "未能把这次录音写入笔记目录。",
       recovery: "笔记目录写入失败，录音已保全到应急目录：{{path}}",
       empty: "没有采集到有效语音。",
+      busyDictation: "听写正在进行，结束后再录随手记。",
+      busyMeeting: "会议正在录音，结束后再录随手记。",
+      micFailed: "无法打开麦克风，请检查输入设备后重试。",
+      noAudio: "麦克风没有传来音频，录音已停止。",
+      interruptedEmpty: "录音已中断，中断前没有采集到有效语音。",
+      startFailed: "无法开始录音，请重试。",
     },
     emptyList: "还没有随手记。按住上方按钮即可录一条。",
     untitled: "未命名笔记",
@@ -133,6 +198,8 @@ export const quickNoteMessages = {
     openNoteFolder: "打开本条目录",
     retryTranscribe: "重试转录",
     retryCleanup: "重试整理",
+    startTranscribe: "开始转录",
+    awaitingStart: "尚未转录。",
     retrying: "正在重试",
     retryStarted: "已开始重试。",
     retryEditHint:
@@ -151,6 +218,54 @@ export const quickNoteMessages = {
       saved: "录音已保存 · 正在转录",
       busy: "随手记 · 麦克风忙",
       error: "随手记 · 保存失败",
+      saving: "随手记 · 保存中",
+      savedAfter: "已保存 · {{reason}}",
+      limitSoon: "即将自动保存 {{time}}",
+      ignored: "已在录音中 {{time}}",
+      busyDictation: "随手记 · 听写进行中",
+      busyMeeting: "随手记 · 会议录音中",
+      micFailed: "随手记 · 麦克风不可用",
+      directoryMissing: "随手记 · 找不到保存目录",
+      interrupted: "随手记 · 录音已中断",
+      stop: "停止并保存",
+    },
+    shortcutHold: "按住 {{shortcut}}",
+    shortcutToggle: "切换 {{shortcut}}",
+    doneShortcut: "完成",
+    clearShortcut: "清空",
+    presetLabel: "外部映射用键",
+    presetPlaceholder: "F13–F24",
+    directoryLocked: "录音期间不能更换保存目录。",
+    directoryForbiddenStored: "当前保存目录不安全。{{reason}}请更换目录。",
+    stopAndSave: "停止并保存",
+    microphoneLocked: "请先结束随手记录音，再更换麦克风。",
+    limitSoon: "剩余不到 30 秒，录满 10 分钟将自动停止并保存。",
+    hints: {
+      other_shortcut_ignored: "正在录音，已忽略另一个快捷键。",
+      dictation_ignored: "随手记正在录音，暂时不能听写。",
+      cancel_ignored: "随手记正在录音，请用「停止并保存」结束。",
+    },
+    endReasons: {
+      max_duration: "已录满 10 分钟",
+      device_lost: "麦克风已断开",
+      system_sleep: "电脑进入睡眠",
+      no_audio: "麦克风没有音频",
+      app_exit: "应用已退出",
+    },
+    directoryErrors: {
+      quick_note_directory_app_data: "应用数据和录音缓存目录会被自动清理。",
+      quick_note_directory_install: "不能把笔记保存在应用安装目录里。",
+      quick_note_directory_temp: "临时目录可能被自动清理。",
+      quick_note_directory_missing:
+        "找不到保存目录，请重新连接磁盘或更换目录。",
+      quick_note_directory_not_directory: "请选择文件夹。",
+      quick_note_directory_not_writable: "无法写入这个目录。",
+      quick_note_directory_link:
+        "暂不支持链接目录或部分云盘目录，请选择普通的本地文件夹。",
+      quick_note_directory_locked: "录音期间不能更换保存目录。",
+      quick_note_directory_not_absolute: "请选择路径完整的文件夹。",
+      quick_note_directory_invalid: "这个目录路径无效。",
+      generic: "无法使用这个目录。",
     },
   },
 } as const;

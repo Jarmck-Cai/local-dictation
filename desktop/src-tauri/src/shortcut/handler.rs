@@ -54,9 +54,11 @@ pub fn handle_shortcut_event(
         }
         return;
     }
-    if binding_id == "quick_note" {
+    if binding_id == crate::quick_note::HOLD_BINDING_ID
+        || binding_id == crate::quick_note::TOGGLE_BINDING_ID
+    {
         if let Some(runtime) = app.try_state::<crate::quick_note::QuickNoteRuntime>() {
-            runtime.handle_shortcut(is_pressed);
+            runtime.handle_shortcut(binding_id, is_pressed);
         } else {
             warn!("QuickNoteRuntime is not initialized");
         }

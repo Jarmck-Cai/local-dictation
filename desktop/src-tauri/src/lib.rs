@@ -370,6 +370,11 @@ fn initialize_core_logic(app_handle: &AppHandle) {
                     Err(e) => log::error!("Failed to unload model via tray: {}", e),
                 }
             }
+            "quick_note_stop" => {
+                if let Some(runtime) = app.try_state::<quick_note::QuickNoteRuntime>() {
+                    runtime.request_stop();
+                }
+            }
             "cancel" => {
                 // Use centralized cancellation that handles all operations
                 crate::actions::cancel_user_operation(app);
@@ -723,6 +728,7 @@ pub fn run(cli_args: CliArgs) {
             quick_note::quick_note_open_root_folder,
             quick_note::quick_note_start_recording,
             quick_note::quick_note_stop_recording,
+            quick_note::quick_note_get_capture_status,
             dictation_cleanup::get_dictation_config,
             dictation_cleanup::save_dictation_config,
             dictation_cleanup::get_dictation_cloud_status,
@@ -1279,6 +1285,7 @@ pub fn run(cli_args: CliArgs) {
         }
         // Teardown transcribe.cpp before exit
         tauri::RunEvent::Exit => {
+            quick_note::shutdown(app);
             meetings::commands::shutdown(app);
             if let Some(rm) = app.try_state::<Arc<AudioRecordingManager>>() {
                 rm.shutdown();

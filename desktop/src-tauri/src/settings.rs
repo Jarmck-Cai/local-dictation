@@ -1005,6 +1005,19 @@ pub fn get_default_settings() -> AppSettings {
         },
     );
 
+    bindings.insert(
+        "quick_note_toggle".to_string(),
+        ShortcutBinding {
+            id: "quick_note_toggle".to_string(),
+            name: "Quick Note (toggle)".to_string(),
+            description:
+                "Press once to start a Quick Note and again to stop and save. Unbound by default."
+                    .to_string(),
+            default_binding: String::new(),
+            current_binding: String::new(),
+        },
+    );
+
     AppSettings {
         settings_schema_version: default_settings_schema_version(),
         bindings,

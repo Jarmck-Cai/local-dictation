@@ -1024,6 +1024,14 @@ async quickNoteStopRecording() : Promise<Result<null, string>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async quickNoteGetCaptureStatus() : Promise<Result<QuickNoteCaptureStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("quick_note_get_capture_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -1298,12 +1306,12 @@ export type TranscribeAcceleratorSetting = "auto" | "cpu" | "gpu"
 export type TypingTool = "auto" | "wtype" | "kwtype" | "dotool" | "ydotool" | "xdotool"
 export type VadBackend = "silero" | "earshot"
 export type WindowsMicrophonePermissionStatus = { supported: boolean; overall_access: PermissionAccess; device_access: PermissionAccess; app_access: PermissionAccess; desktop_app_access: PermissionAccess }
-export type QuickNoteDirectoryInfo = { path: string; default_path: string; is_default: boolean; exists: boolean; writable: boolean; looks_like_sync_folder: boolean }
-export type QuickNoteEntrySummary = { id: string; folder_path: string; created_at: string; duration_ms: number; title: string | null; preview: string | null; status: string; failed_step: string | null; error: string | null; note_edited: boolean; has_audio: boolean; has_asr: boolean; has_note: boolean }
+export type QuickNoteDirectoryInfo = { path: string; default_path: string; is_default: boolean; exists: boolean; writable: boolean; looks_like_sync_folder: boolean; problem: string | null }
+export type QuickNoteEntrySummary = { id: string; folder_path: string; created_at: string; duration_ms: number; title: string | null; preview: string | null; status: string; failed_step: string | null; error: string | null; note_edited: boolean; has_audio: boolean; has_asr: boolean; has_note: boolean; capture_end_reason: string | null }
 export type QuickNoteEntryDetail = { summary: QuickNoteEntrySummary; note_markdown: string | null; asr_text: string | null; audio_path: string | null; retry_note_files: string[] }
 export type NoteCleanupRequest = { raw_text: string; language: string | null; hint_terms: string[] | null; duration_ms: number | null; recorded_at: string | null }
 export type NoteCleanupResponse = { title: string; faithful_markdown: string; ai_notes_markdown: string; provider: string; model: string; cleanup_ms: number; fallback_used: boolean; fallback_reason: string | null }
-export type QuickNoteCaptureStatus = { phase: string; duration_ms: number | null; message: string | null; note_id: string | null; recovery_path: string | null }
+export type QuickNoteCaptureStatus = { phase: string; duration_ms: number | null; message: string | null; note_id: string | null; recovery_path: string | null; mode: string | null; started_at_ms: number | null; session_id: number; revision: number; hint: string | null; limit_soon: boolean; end_reason: string | null }
 
 /** tauri-specta globals **/
 

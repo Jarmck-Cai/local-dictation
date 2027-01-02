@@ -12,6 +12,13 @@ const COMPOUND_KEY_DISPLAY: Record<string, string> = {
   pagedown: "Page Down",
   printscreen: "Print Screen",
   scrolllock: "Scroll Lock",
+  contextmenu: "Menu",
+  playpause: "Play/Pause",
+  prevtrack: "Previous Track",
+  nexttrack: "Next Track",
+  mousemiddle: "Middle Mouse",
+  mousex1: "Mouse 4",
+  mousex2: "Mouse 5",
 };
 
 /**

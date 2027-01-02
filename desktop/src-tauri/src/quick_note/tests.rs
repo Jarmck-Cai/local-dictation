@@ -1,4 +1,12 @@
-use super::gesture::{has_speech_energy, GestureOutput, GesturePhase, HoldGesture};
+use super::directory::{self, DirectoryPolicy, ForbiddenKind};
+use super::gesture::has_speech_energy;
+use super::gesture::{
+    CaptureEffect as E, CaptureInput as I, CaptureMachine, CapturePhase as P,
+    CaptureSource::{Hold, Toggle, Ui},
+    EndReason, Watchdog, WatchdogVerdict as V,
+};
+use std::time::Duration;
+
 use super::pipeline::{
     join_transcripts, render_cleaned_note, render_plain_note, retry_write_note_for_test,
     split_samples_for_gateway, NoteCleanupRequest, NoteCleanupResponse,
@@ -41,6 +49,7 @@ fn sample_manifest(id: &str) -> QuickNoteManifest {
         title: None,
         note_sha256: None,
         retry_note_file: None,
+        capture_end_reason: None,
     }
 }
 
@@ -131,59 +140,329 @@ fn migrate_empty_quick_note_default_to_f9_without_overwriting_custom_keys() {
     assert_eq!(stored["quick_note"].current_binding, "");
 }
 
-#[test]
-fn hold_gesture_ignores_auto_repeat_and_stops_on_release() {
-    let mut gesture = HoldGesture::new();
-    assert_eq!(gesture.on_press(), GestureOutput::Start);
-    assert_eq!(gesture.on_press(), GestureOutput::None);
-    assert!(gesture.mark_recording());
-    assert_eq!(gesture.phase(), GesturePhase::Recording);
-    assert_eq!(gesture.on_release(), GestureOutput::Stop);
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+fn recording(source: super::gesture::CaptureSource) -> CaptureMachine {
+    let mut m = CaptureMachine::default();
+    assert_eq!(
+        m.handle(I::Press(source), ms(0)),
+        E::Start { session: 1, source }
+    );
+    assert!(m.started(1));
+    m
 }
 
 #[test]
-fn releasing_either_combo_key_is_a_release_edge() {
-    // Handy-keys emits Released when any required key of the combo goes up.
-    let mut gesture = HoldGesture::new();
-    assert_eq!(gesture.on_press(), GestureOutput::Start);
-    assert!(gesture.mark_recording());
-    assert_eq!(gesture.on_release(), GestureOutput::Stop);
+fn hold_ignores_auto_repeat_and_stops_on_release() {
+    let mut m = recording(Hold);
+    assert_eq!(m.handle(I::Press(Hold), ms(50)), E::None);
+    assert_eq!(m.handle(I::Release(Hold), ms(900)), E::Stop { session: 1 });
+    assert_eq!(m.handle(I::Release(Hold), ms(901)), E::None);
+    m.finish(1);
+    assert_eq!(m.phase(), P::Idle);
+    assert_eq!(
+        m.handle(I::Press(Hold), ms(1000)),
+        E::Start {
+            session: 2,
+            source: Hold
+        }
+    );
 }
 
 #[test]
-fn early_release_during_preparing_aborts_without_recording() {
-    let mut gesture = HoldGesture::new();
-    assert_eq!(gesture.on_press(), GestureOutput::Start);
-    assert_eq!(gesture.phase(), GesturePhase::Preparing);
-    assert_eq!(gesture.on_release(), GestureOutput::AbortPreparing);
-    assert!(!gesture.mark_recording());
-    gesture.mark_stopped();
-    assert_eq!(gesture.phase(), GesturePhase::Idle);
+fn early_release_during_start_aborts() {
+    let mut m = CaptureMachine::default();
+    m.handle(I::Press(Hold), ms(0));
+    assert_eq!(m.handle(I::Release(Hold), ms(10)), E::Abort { session: 1 });
+    assert!(!m.started(1));
+    m.finish(1);
+    assert_eq!(m.phase(), P::Idle);
 }
 
 #[test]
-fn post_stop_requires_full_release_before_next_press() {
-    let mut gesture = HoldGesture::new();
-    gesture.on_press();
-    gesture.mark_recording();
-    gesture.on_release();
-    gesture.mark_stopped();
-    // Phantom press while still conceptually held is ignored by the held flag
-    // after a real release; a new press after Idle starts cleanly.
-    assert_eq!(gesture.phase(), GesturePhase::Idle);
-    assert_eq!(gesture.on_press(), GestureOutput::Start);
+fn held_key_after_forced_stop_cannot_retrigger() {
+    let mut m = recording(Hold);
+    assert!(m.force_stop(1));
+    assert!(!m.force_stop(1));
+    m.finish(1);
+    assert_eq!(m.handle(I::Press(Hold), ms(5000)), E::None);
+    assert_eq!(m.handle(I::Release(Hold), ms(5100)), E::None);
+    assert!(matches!(
+        m.handle(I::Press(Hold), ms(5200)),
+        E::Start { .. }
+    ));
 }
 
 #[test]
-fn held_key_after_timeout_stop_cannot_retrigger_until_release() {
-    let mut gesture = HoldGesture::new();
-    gesture.on_press();
-    gesture.mark_recording();
-    gesture.mark_stopped();
-    assert_eq!(gesture.phase(), GesturePhase::AwaitRelease);
-    assert_eq!(gesture.on_press(), GestureOutput::None);
-    assert_eq!(gesture.on_release(), GestureOutput::None);
-    assert_eq!(gesture.phase(), GesturePhase::Idle);
+fn toggle_starts_survives_release_and_stops_on_second_press() {
+    let mut m = recording(Toggle);
+    assert_eq!(m.handle(I::Press(Toggle), ms(2000)), E::None, "auto-repeat");
+    assert_eq!(m.handle(I::Release(Toggle), ms(2100)), E::None);
+    assert_eq!(m.phase(), P::Recording);
+    assert_eq!(m.handle(I::Press(Toggle), ms(9000)), E::Stop { session: 1 });
+    assert_eq!(m.handle(I::Stop, ms(9001)), E::None, "saved once");
+}
+
+#[test]
+fn toggle_debounce_absorbs_double_sends() {
+    let mut m = recording(Toggle);
+    m.handle(I::Release(Toggle), ms(20));
+    assert_eq!(m.handle(I::Press(Toggle), ms(150)), E::None);
+    m.handle(I::Release(Toggle), ms(170));
+    assert_eq!(m.phase(), P::Recording);
+    assert_eq!(m.handle(I::Press(Toggle), ms(3000)), E::Stop { session: 1 });
+    m.finish(1);
+    m.handle(I::Release(Toggle), ms(3020));
+    assert_eq!(m.handle(I::Press(Toggle), ms(3200)), E::None);
+    m.handle(I::Release(Toggle), ms(3220));
+    assert!(matches!(
+        m.handle(I::Press(Toggle), ms(3500)),
+        E::Start { session: 2, .. }
+    ));
+}
+
+#[test]
+fn other_sources_never_take_over_a_capture() {
+    for (owner, other) in [(Hold, Toggle), (Toggle, Hold), (Ui, Toggle), (Toggle, Ui)] {
+        let mut m = recording(owner);
+        assert_eq!(
+            m.handle(I::Press(other), ms(2000)),
+            E::Ignored { session: 1 }
+        );
+        assert_eq!(m.handle(I::Release(other), ms(2500)), E::None);
+        assert_eq!(m.owner(), Some(owner));
+        assert_eq!(m.phase(), P::Recording);
+        assert_eq!(m.handle(I::Stop, ms(3000)), E::Stop { session: 1 });
+    }
+}
+
+#[test]
+fn stale_sessions_are_ignored_and_reset_clears_latches() {
+    let mut m = recording(Toggle);
+    assert!(!m.force_stop(7));
+    m.finish(7);
+    assert_eq!(m.phase(), P::Recording);
+    assert_eq!(m.reset_keys(), E::None);
+    assert_eq!(m.handle(I::Press(Toggle), ms(2000)), E::Stop { session: 1 });
+
+    let mut m = recording(Hold);
+    assert_eq!(m.reset_keys(), E::Stop { session: 1 });
+}
+
+#[test]
+fn watchdog_warns_once_then_stops_at_limit() {
+    let s = Duration::from_secs;
+    let mut w = Watchdog::default();
+    assert_eq!(w.check(s(569), ms(200), true, false), V::Continue);
+    assert_eq!(w.check(s(570), ms(200), true, false), V::WarnLimit);
+    assert_eq!(w.check(s(580), ms(200), true, false), V::Continue);
+    assert_eq!(
+        w.check(s(600), ms(200), true, false),
+        V::Stop(EndReason::MaxDuration)
+    );
+}
+
+#[test]
+fn watchdog_detects_device_loss_sleep_and_missing_audio() {
+    let s = Duration::from_secs;
+    let mut w = Watchdog::default();
+    assert_eq!(
+        w.check(s(5), ms(200), true, true),
+        V::Stop(EndReason::DeviceLost)
+    );
+    assert_eq!(
+        w.check(s(5), s(300), true, false),
+        V::Stop(EndReason::SystemSleep)
+    );
+    assert_eq!(w.check(s(3), ms(20), false, false), V::Continue);
+    assert_eq!(
+        w.check(s(8), ms(20), false, false),
+        V::Stop(EndReason::NoAudio)
+    );
+}
+
+#[test]
+fn toggle_binding_defaults_unbound_and_skips_f9_migration() {
+    let settings = get_default_settings();
+    let toggle = &settings.bindings["quick_note_toggle"];
+    assert_eq!(toggle.default_binding, "");
+    assert_eq!(toggle.current_binding, "");
+
+    let mut stored = settings.bindings.clone();
+    stored.remove("quick_note_toggle");
+    stored.get_mut("quick_note").unwrap().current_binding = "ctrl_right".into();
+    crate::settings::merge_missing_bindings_for_test(&mut stored);
+    assert!(!crate::settings::migrate_quick_note_bindings_for_test(
+        &mut stored
+    ));
+    assert_eq!(stored["quick_note_toggle"].current_binding, "");
+    assert_eq!(stored["quick_note"].current_binding, "ctrl_right");
+}
+
+fn text(path: &std::path::Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn directory_choice_requires_existing_writable_folder() {
+    let home = fs::canonicalize(temp_root("choose")).unwrap();
+    let policy = DirectoryPolicy::default();
+    let choose = |p: &std::path::Path| directory::validate_choice(text(p), &home, &policy);
+    let good = home.join("notes");
+    fs::create_dir(&good).unwrap();
+    assert_eq!(choose(&good), Ok(Some(text(&good).to_string())));
+    assert_eq!(directory::validate_choice("", &home, &policy), Ok(None));
+
+    let missing = home.join("missing");
+    assert_eq!(choose(&missing), Err("quick_note_directory_missing".into()));
+    assert!(!missing.exists());
+    let file = home.join("file.txt");
+    fs::write(&file, "x").unwrap();
+    assert_eq!(
+        choose(&file),
+        Err("quick_note_directory_not_directory".into())
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn forbidden_directories_are_refused_and_stored_ones_only_reported() {
+    let home = fs::canonicalize(temp_root("forbid")).unwrap();
+    let data = home.join("Data");
+    let install = home.join("Install");
+    let temp = home.join("Temp");
+    for dir in [
+        data.join("recordings/sub"),
+        install.join("x"),
+        temp.join("y"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut policy = DirectoryPolicy::default();
+    policy.forbid_app_data(&data);
+    policy.forbid(ForbiddenKind::Install, install.clone());
+    policy.forbid(ForbiddenKind::Temp, temp.clone());
+    for (dir, code) in [
+        (data.clone(), "quick_note_directory_app_data"),
+        (data.join("recordings/sub"), "quick_note_directory_app_data"),
+        (install.join("x"), "quick_note_directory_install"),
+        (temp.join("y"), "quick_note_directory_temp"),
+    ] {
+        assert_eq!(
+            directory::validate_choice(text(&dir), &home, &policy),
+            Err(code.into())
+        );
+        let info = directory::describe(Some(text(&dir)), &home, &policy);
+        assert_eq!(info.problem.as_deref(), Some(code));
+        assert_eq!(info.path, text(&dir));
+    }
+    let mut loose = DirectoryPolicy::default();
+    loose.forbid_install(home.clone(), &home);
+    assert_eq!(loose.forbidden_kind(&install), None);
+    let sibling = home.join("Data2");
+    fs::create_dir(&sibling).unwrap();
+    assert!(directory::validate_choice(text(&sibling), &home, &policy).is_ok());
+    assert_eq!(
+        directory::windows_components(r"\\?\C:\Users\A\Data"),
+        directory::windows_components("c:/users/a/data/")
+    );
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn missing_custom_root_is_not_recreated() {
+    let home = temp_root("gone");
+    let root = home.join("gone");
+    let created = chrono::Local::now();
+    let id = new_note_id(created);
+    let folder = note_folder(&root, created, &id);
+    assert_eq!(
+        directory::create_note_folder(&root, &folder, true),
+        Err("quick_note_directory_missing".into())
+    );
+    assert!(!root.exists());
+    let policy = DirectoryPolicy::default();
+    assert_eq!(
+        directory::describe(Some(text(&root)), &home, &policy)
+            .problem
+            .as_deref(),
+        Some("quick_note_directory_missing")
+    );
+    fs::create_dir(&root).unwrap();
+    directory::create_note_folder(&root, &folder, true).unwrap();
+    assert!(folder.is_dir());
+
+    assert_eq!(directory::describe(None, &home, &policy).problem, None);
+    let default = storage::default_directory(&home);
+    directory::create_note_folder(&default, &note_folder(&default, created, &id), false).unwrap();
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn sync_folders_are_detected_by_name_root_and_marker() {
+    let home = temp_root("sync");
+    let mut policy = DirectoryPolicy::default();
+    assert!(policy.is_sync_folder(&home.join("坚果云").join("a")));
+    assert!(policy.is_sync_folder(&home.join("BaiduSyncdisk")));
+    let custom = home.join("Work");
+    fs::create_dir_all(custom.join("notes")).unwrap();
+    assert!(!policy.is_sync_folder(&custom.join("notes")));
+    let info = serde_json::json!({ "personal": { "path": text(&custom) } }).to_string();
+    policy.sync_roots = directory::dropbox_roots(info.as_bytes());
+    assert!(policy.is_sync_folder(&custom.join("notes")));
+    fs::create_dir(home.join(".dropbox")).unwrap();
+    assert!(!DirectoryPolicy::default().is_sync_folder(&custom.join("notes")));
+    fs::create_dir(custom.join(".stfolder")).unwrap();
+    assert!(DirectoryPolicy::default().is_sync_folder(&custom.join("notes")));
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn dictation_cleanup_never_touches_quick_notes() {
+    let home = fs::canonicalize(temp_root("isolation")).unwrap();
+    let data = home.join("appdata");
+    let recordings = data.join("recordings");
+    fs::create_dir_all(&recordings).unwrap();
+    fs::create_dir_all(data.join("meetings")).unwrap();
+    let cached = recordings.join("handy-1.wav");
+    fs::write(&cached, b"cached").unwrap();
+
+    let created = chrono::Local::now();
+    let id = new_note_id(created);
+    let root = storage::default_directory(&home);
+    let folder = note_folder(&root, created, &id);
+    directory::create_note_folder(&root, &folder, false).unwrap();
+    write_wav(&folder.join(SOURCE_WAV), &[0.1; 64]).unwrap();
+    let mut manifest = sample_manifest(&id);
+    manifest.capture_end_reason = Some("device_lost".into());
+    write_manifest(&folder, &manifest).unwrap();
+    let recovery = storage::save_recovery_wav(&data, &id, &[0.1; 64]).unwrap();
+
+    let later = std::time::SystemTime::now() + Duration::from_secs(30 * 86_400);
+    let report = crate::retention::cleanup_audio_directory(&recordings, later).unwrap();
+    assert_eq!(report.deleted, 1);
+    assert!(!cached.exists());
+    let _ = crate::meetings::commands::prune_data_root(&data);
+
+    assert!(folder.join(SOURCE_WAV).is_file());
+    assert!(recovery.is_file());
+    assert!(!recovery.starts_with(&recordings));
+    let listed = list_entries(&root).unwrap();
+    assert_eq!(listed[0].capture_end_reason.as_deref(), Some("device_lost"));
+    let _ = fs::remove_dir_all(home);
+}
+
+#[test]
+fn manifest_without_end_reason_stays_compatible() {
+    let manifest = sample_manifest("20270101-120000-abcd");
+    let json = serde_json::to_string(&manifest).unwrap();
+    assert!(!json.contains("capture_end_reason"));
+    assert_eq!(
+        serde_json::from_str::<QuickNoteManifest>(&json).unwrap(),
+        manifest
+    );
 }
 
 #[test]
