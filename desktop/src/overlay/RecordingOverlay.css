@@ -227,6 +227,13 @@
   max-width: 240px;
   font-variant-numeric: tabular-nums;
 }
+/* Progress plus the reason capture ended. */
+.scard.compact.quick-note.wide {
+  width: 400px;
+}
+.scard.compact.quick-note.wide .swork-label {
+  max-width: 340px;
+}
 /* Live capture: dot | label | stop button. Keep below the 420px window. */
 .scard.compact.quick-note.live {
   width: 380px;

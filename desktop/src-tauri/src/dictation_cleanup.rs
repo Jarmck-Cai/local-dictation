@@ -5,8 +5,15 @@
 
 #[path = "dictation_cloud_policy.rs"]
 mod cloud_policy;
+#[path = "dictation_note_cleanup.rs"]
+mod note;
 #[path = "dictation_cleanup_policy.rs"]
 mod policy;
+
+pub(crate) use note::{
+    capture_note_policy, note_revocation_epoch, note_revocation_reason, revoke_note_cloud,
+    run_note_cloud_cleanup, NoteCleanupOutcome, NotePolicyView,
+};
 
 pub(crate) use policy::validate_cleanup_text;
 
@@ -143,6 +150,20 @@ struct CloudRuntime {
     gate: cloud_policy::CloudGate,
     next_id: u64,
     active: Vec<(u64, AbortHandle)>,
+    /// Quick Note requests, kept apart so they never feed `gate`.
+    note_active: Vec<note::NoteInFlight>,
+    note_epoch: u64,
+    note_abort_reason: Option<&'static str>,
+}
+
+fn apply_cloud_pause(runtime: &mut CloudRuntime, paused: bool) {
+    let invalidate = runtime.gate.set_manual_paused(paused);
+    if paused || invalidate {
+        for (_, abort) in runtime.active.drain(..) {
+            abort.abort();
+        }
+        runtime.abort_notes("cloud_paused_during_cleanup");
+    }
 }
 
 fn cloud_now_ms() -> u64 {
@@ -217,12 +238,7 @@ fn update_cloud_pause(app: &AppHandle, desired: Option<bool>) -> Result<CloudSta
             let _ = std::fs::remove_file(&pending);
             return Err("cleanup_storage_unavailable".into());
         }
-        let invalidate = runtime.gate.set_manual_paused(paused);
-        if paused || invalidate {
-            for (_, abort) in runtime.active.drain(..) {
-                abort.abort();
-            }
-        }
+        apply_cloud_pause(&mut runtime, paused);
         cloud_status(&runtime)
     };
     let _ = app.emit("dictation-cloud-state", status.clone());
@@ -371,6 +387,9 @@ pub fn save_dictation_config(
     let bytes = serde_json::to_vec_pretty(&config).map_err(|_| "cleanup_config_invalid")?;
     std::fs::write(data_path(&app, CONFIG_FILE).map_err(str::to_string)?, bytes)
         .map_err(|_| "cleanup_storage_unavailable")?;
+    if let Ok(mut runtime) = CLOUD_RUNTIME.lock() {
+        note::on_mode_saved(&mut runtime, config.mode);
+    }
     Ok(config.view())
 }
 

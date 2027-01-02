@@ -1,6 +1,9 @@
+import { quickNoteStatusMessages } from "./quick-note-status-translations";
+
 /** Complete root `quickNotes` subtree, registered by i18n/index.ts. */
 export const quickNoteMessages = {
   en: {
+    ...quickNoteStatusMessages.en,
     nav: "Quick notes",
     shortcutLabel: "Shortcut",
     shortcutUnbound: "No global shortcut is set.",
@@ -142,6 +145,7 @@ export const quickNoteMessages = {
     },
   },
   zh: {
+    ...quickNoteStatusMessages.zh,
     nav: "随手记",
     shortcutLabel: "快捷键",
     shortcutUnbound: "尚未绑定全局快捷键。",

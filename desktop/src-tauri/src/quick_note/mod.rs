@@ -4,6 +4,10 @@
 mod directory;
 mod gesture;
 pub(crate) mod pipeline;
+#[cfg(test)]
+mod pipeline_tests;
+mod recovery;
+mod status;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -19,7 +23,7 @@ use gesture::{
     duration_ms, has_speech_energy, CaptureEffect, CaptureInput, CaptureMachine, CapturePhase,
     CaptureSource, EndReason, Watchdog, WatchdogVerdict,
 };
-use pipeline::{PipelineJob, PipelineWorker};
+use pipeline::{CapturedPolicy, PipelineWorker};
 use serde::Serialize;
 use specta::Type;
 use std::path::PathBuf;
@@ -54,16 +58,22 @@ pub struct QuickNoteCaptureStatus {
 struct ActiveCapture {
     session: u64,
     permit: RecordingPermit,
-    snapshot_root: PathBuf,
-    custom_root: bool,
-    folder: PathBuf,
-    note_id: String,
-    created_at: String,
+    target: SaveTarget,
     started: Instant,
     cancel_generation: u64,
     readiness: Option<RecordingReadiness>,
     last_tick: SystemTime,
     watchdog: Watchdog,
+}
+
+/// Destination and consent fixed when capture starts.
+pub(super) struct SaveTarget {
+    pub snapshot_root: PathBuf,
+    pub custom_root: bool,
+    pub folder: PathBuf,
+    pub note_id: String,
+    pub created_at: String,
+    pub policy: CapturedPolicy,
 }
 
 /// Everything mutable about capture lives under one lock. Slow work runs
@@ -421,6 +431,7 @@ impl Shared {
         let created = chrono::Local::now();
         let note_id = storage::new_note_id(created);
         let folder = storage::note_folder(&snapshot_root, created, &note_id);
+        let policy = self.worker.remember_capture();
         let cancel_generation = recorder.cancel_generation();
         let readiness = recorder
             .try_start_recording(QUICK_NOTE_CAPTURE_ID, VadPolicy::Disabled)
@@ -429,11 +440,14 @@ impl Shared {
         Ok(ActiveCapture {
             session,
             permit,
-            snapshot_root,
-            custom_root,
-            folder,
-            note_id,
-            created_at: created.to_rfc3339(),
+            target: SaveTarget {
+                snapshot_root,
+                custom_root,
+                folder,
+                note_id,
+                created_at: created.to_rfc3339(),
+                policy,
+            },
             started: Instant::now(),
             cancel_generation,
             readiness: Some(readiness),
@@ -570,8 +584,8 @@ impl Shared {
             return;
         }
 
-        let saved = persist_saved_note(&active, &samples, end_reason.clone());
-        let note_id = active.note_id.clone();
+        let saved = persist_saved_note(&self.worker, &active.target, &samples, end_reason.clone());
+        let note_id = active.target.note_id.clone();
         match saved {
             Ok(()) => {
                 drop(active.permit);
@@ -580,13 +594,14 @@ impl Shared {
                     s.note_id = Some(note_id.clone());
                     s.end_reason = end_reason;
                 });
-                if !self.lock().exiting {
-                    pipeline::emit_updated(&self.app, &note_id, &active.folder);
-                    self.worker.enqueue(PipelineJob {
-                        note_id,
-                        folder: active.folder,
-                    });
-                }
+                // While exiting the job stays indexed and resumes on next start.
+                let exiting = self.lock().exiting;
+                self.worker.finish_save(
+                    &note_id,
+                    &active.target.folder,
+                    active.target.policy,
+                    exiting,
+                );
             }
             Err(error) => {
                 log::warn!("Quick note save failed: {error}");
@@ -610,6 +625,7 @@ impl Shared {
     fn shutdown(&self) {
         let mut core = self.lock();
         core.exiting = true;
+        self.worker.stop_recovery();
         if !core.machine.is_active() {
             return;
         }
@@ -645,31 +661,47 @@ impl Shared {
     }
 }
 
-fn persist_saved_note(
-    active: &ActiveCapture,
+/// The single save path for every way a capture can end. The job is indexed
+/// with its policy before any file is written.
+pub(super) fn persist_saved_note(
+    worker: &PipelineWorker,
+    target: &SaveTarget,
     samples: &[f32],
     end_reason: Option<String>,
 ) -> Result<(), String> {
-    directory::create_note_folder(&active.snapshot_root, &active.folder, active.custom_root)?;
-    let wav_path = active.folder.join(storage::SOURCE_WAV);
+    directory::create_note_folder(&target.snapshot_root, &target.folder, target.custom_root)?;
+    worker.begin_save(
+        &target.note_id,
+        &target.folder,
+        &target.policy,
+        end_reason.clone(),
+    );
+    let result = write_saved_files(target, samples, end_reason);
+    if result.is_err() {
+        worker.abandon_save(&target.folder);
+    }
+    result
+}
+
+fn write_saved_files(
+    target: &SaveTarget,
+    samples: &[f32],
+    end_reason: Option<String>,
+) -> Result<(), String> {
+    let wav_path = target.folder.join(storage::SOURCE_WAV);
     let audio_sha256 = storage::write_wav(&wav_path, samples)?;
     let manifest = storage::QuickNoteManifest {
         schema_version: storage::SCHEMA_VERSION,
-        id: active.note_id.clone(),
-        created_at: active.created_at.clone(),
+        id: target.note_id.clone(),
+        created_at: target.created_at.clone(),
         duration_ms: duration_ms(samples.len()),
         status: "saved".into(),
-        failed_step: None,
-        error: None,
         audio_sha256: Some(audio_sha256),
-        asr_route: None,
-        cleanup_route: None,
-        title: None,
-        note_sha256: None,
-        retry_note_file: None,
         capture_end_reason: end_reason,
+        policy: Some(target.policy.snapshot.clone()),
+        ..Default::default()
     };
-    storage::write_manifest(&active.folder, &manifest)
+    storage::write_manifest(&target.folder, &manifest)
 }
 
 fn home_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -757,6 +789,11 @@ pub fn shortcuts_reset(app: &AppHandle) {
     }
 }
 
+/// Resume indexed work in the background once transcription is available.
+pub fn start_recovery(app: &AppHandle) {
+    PipelineWorker::schedule_recovery(app.clone());
+}
+
 #[tauri::command]
 #[specta::specta]
 pub fn quick_note_get_directory_info(app: AppHandle) -> Result<QuickNoteDirectoryInfo, String> {
@@ -803,7 +840,10 @@ pub fn quick_note_set_directory(
 #[tauri::command]
 #[specta::specta]
 pub fn quick_note_list_entries(app: AppHandle) -> Result<Vec<QuickNoteEntrySummary>, String> {
-    storage::list_entries(&runtime(&app)?.shared.current_root()?)
+    let runtime = runtime(&app)?.shared.clone();
+    storage::list_entries_with(&runtime.current_root()?, &|folder| {
+        runtime.worker.is_active(folder)
+    })
 }
 
 #[tauri::command]
@@ -812,7 +852,14 @@ pub fn quick_note_get_entry_detail(
     app: AppHandle,
     note_id: String,
 ) -> Result<QuickNoteEntryDetail, String> {
-    storage::entry_detail(&runtime(&app)?.shared.current_root()?, &note_id)
+    let runtime = runtime(&app)?.shared.clone();
+    let mut detail = storage::entry_detail(&runtime.current_root()?, &note_id, &|folder| {
+        runtime.worker.is_active(folder)
+    })?;
+    if detail.summary.retry_kind.as_deref() == Some(status::RETRY_CLEANUP) {
+        detail.retry_blocked_reason = runtime.worker.cleanup_blocked_reason();
+    }
+    Ok(detail)
 }
 
 #[tauri::command]
@@ -821,14 +868,18 @@ pub fn quick_note_retry_entry(app: AppHandle, note_id: String) -> Result<(), Str
     let runtime = runtime(&app)?.shared.clone();
     let root = runtime.current_root()?;
     let folder = storage::find_note_folder(&root, &note_id)?;
-    runtime.worker.enqueue(PipelineJob { note_id, folder });
-    Ok(())
+    runtime.worker.retry(&note_id, &folder)
 }
 
 #[tauri::command]
 #[specta::specta]
 pub fn quick_note_delete_entry(app: AppHandle, note_id: String) -> Result<(), String> {
-    storage::delete_entry(&runtime(&app)?.shared.current_root()?, &note_id)
+    let runtime = runtime(&app)?.shared.clone();
+    let root = runtime.current_root()?;
+    let folder = storage::find_note_folder(&root, &note_id)?;
+    runtime
+        .worker
+        .delete(&folder, || storage::delete_entry(&root, &note_id))
 }
 
 #[tauri::command]

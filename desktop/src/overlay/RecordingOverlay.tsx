@@ -25,6 +25,7 @@ import {
   QUICK_NOTE_CAPTURE_EVENT,
 } from "@/lib/quickNotes";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
+import { useQuickNoteProgress } from "./useQuickNoteProgress";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 import { pasteErrorCode } from "@/lib/dictationState";
 import {
@@ -102,6 +103,7 @@ const RecordingOverlay: React.FC = () => {
   );
   const [quickNoteNow, setQuickNoteNow] = useState(() => Date.now());
   const [quickNoteHint, setQuickNoteHint] = useState<string | null>(null);
+  const quickNoteProgress = useQuickNoteProgress(quickNote?.note_id);
   const quickNoteVisibleRef = useRef(false);
   const quickNoteLatest = useRef<QuickNoteCaptureStatus | null>(null);
   const quickNoteHideTimer = useRef<number>();
@@ -336,10 +338,13 @@ const RecordingOverlay: React.FC = () => {
       captureElapsedMs(quickNote, quickNoteNow),
     );
     const reasonKey = endReasonKey(quickNote.end_reason);
-    const label = t(overlayLabelKey(quickNote, quickNoteHint), {
-      time,
-      reason: reasonKey ? t(reasonKey) : "",
-    });
+    const label = t(
+      overlayLabelKey(quickNote, quickNoteHint, quickNoteProgress),
+      {
+        time,
+        reason: reasonKey ? t(reasonKey) : "",
+      },
+    );
     const working = quickNote.phase !== "recording";
     const live = isCaptureActive(quickNote.phase);
     return (
@@ -348,7 +353,7 @@ const RecordingOverlay: React.FC = () => {
         className={`ov-stage ${position} ov-fade ${isVisible ? "show" : ""}`}
       >
         <div
-          className={`scard compact quick-note ${working ? "cworking" : ""} ${live ? "live" : ""}`}
+          className={`scard compact quick-note ${working ? "cworking" : ""} ${live ? "live" : ""} ${reasonKey && quickNote.phase === "saved" ? "wide" : ""}`}
         >
           <div className="sbase">
             <div className="sbase-l">

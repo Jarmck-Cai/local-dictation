@@ -23,32 +23,31 @@ import { useQuickNoteCapture } from "@/hooks/useQuickNoteCapture";
 import { useSettings } from "@/hooks/useSettings";
 import { formatKeyCombination } from "@/lib/utils/keyboard";
 import {
-  awaitsManualStart,
   captureElapsedMs,
   captureErrorKey,
+  captureLabelKey,
   capturePhaseFromStatus,
   createRequestGate,
   directoryErrorKey,
-  endReasonKey,
-  entryTitle,
   formatQuickNoteDuration,
   isCaptureActive,
   isForbiddenDirectory,
-  listStatusKind,
   pageNoticeMs,
   QUICK_NOTE_UPDATED_EVENT,
+  savedNotice,
   type QuickNoteUpdatedPayload,
 } from "@/lib/quickNotes";
 import { QuickNoteShortcuts } from "../settings/QuickNoteShortcuts";
 import { Button } from "../ui/Button";
 import { QuickNoteDetail } from "./QuickNoteDetail";
+import { QuickNoteList, useQuickNoteActions } from "./QuickNoteList";
 import "./quickNotes.css";
 
 const scrollParent = (element: HTMLElement | null) =>
   element?.closest<HTMLElement>(".qs-content") ?? null;
 
 export const QuickNotes = () => {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const { settings } = useSettings();
   const osType = useOsType();
   const [directory, setDirectory] = useState<QuickNoteDirectoryInfo | null>(
@@ -60,7 +59,6 @@ export const QuickNotes = () => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [shortcutOpen, setShortcutOpen] = useState(false);
   const [notice, setNotice] = useState<QuickNoteCaptureStatus | null>(null);
-  const [retrying, setRetrying] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [holding, setHolding] = useState(false);
@@ -126,6 +124,11 @@ export const QuickNotes = () => {
     },
     [t],
   );
+
+  const actions = useQuickNoteActions(() => {
+    void loadEntries();
+    if (selectedIdRef.current) void loadDetail(selectedIdRef.current);
+  });
 
   useEffect(() => {
     void loadDirectory();
@@ -279,16 +282,11 @@ export const QuickNotes = () => {
     directory?.problem && errorKey === directoryErrorKey(directory.problem)
       ? null
       : errorKey;
-  const endReason = endReasonKey(notice?.end_reason);
+  const saved = notice?.phase === "saved" ? savedNotice(entries, notice) : null;
   const time = formatQuickNoteDuration(
     phase === "recording" ? elapsedMs : captureElapsedMs(capture, Date.now()),
   );
-  const captureLabel =
-    phase === "recording"
-      ? t("quickNotes.capture.recording", { time })
-      : phase === "saving"
-        ? t("quickNotes.capture.saving")
-        : t("quickNotes.capture.preparing");
+  const captureLabel = t(captureLabelKey(phase), { time });
   const liveHint = hint
     ? t(hint)
     : active && capture?.limit_soon
@@ -326,19 +324,10 @@ export const QuickNotes = () => {
         <QuickNoteDetail
           key={detail.summary.id}
           detail={detail}
-          retrying={retrying}
+          retrying={actions.retryingId === detail.summary.id}
           deleting={deleting}
           onBack={() => setSelectedId(null)}
-          onRetry={async () => {
-            setRetrying(true);
-            const result = await commands.quickNoteRetryEntry(
-              detail.summary.id,
-            );
-            setRetrying(false);
-            if (result.status === "ok")
-              toast.success(t("quickNotes.retryStarted"));
-            else toast.error(result.error);
-          }}
+          onRetry={() => actions.retry(detail.summary.id)}
           onDelete={async () => {
             setDeleting(true);
             const result = await commands.quickNoteDeleteEntry(
@@ -348,7 +337,7 @@ export const QuickNotes = () => {
             if (result.status === "ok") {
               setSelectedId(null);
               void loadEntries();
-            } else toast.error(result.error);
+            } else actions.showError(result.error);
           }}
         />
       </div>
@@ -499,11 +488,12 @@ export const QuickNotes = () => {
         {!active && (
           <p className="qs-quick-caption">{t("quickNotes.holdHint")}</p>
         )}
-        {notice?.phase === "saved" && (
+        {saved && (
           <p className="qs-quick-caption" role="status">
-            {endReason
-              ? t("quickNotes.overlay.savedAfter", { reason: t(endReason) })
-              : t("quickNotes.capture.saved")}
+            {t(saved.key, {
+              state: t(saved.stateKey),
+              reason: saved.reasonKey ? t(saved.reasonKey) : "",
+            })}
           </p>
         )}
         {captureError && (
@@ -523,47 +513,12 @@ export const QuickNotes = () => {
           {t("quickNotes.loadFailed")}
         </p>
       )}
-      {entries.length === 0 ? (
-        <p className="qs-empty">{t("quickNotes.emptyList")}</p>
-      ) : (
-        <div className="qs-quick-list">
-          {entries.map((entry) => {
-            const status = awaitsManualStart(entry)
-              ? "saved"
-              : listStatusKind(entry.status);
-            const recorded = entry.created_at
-              ? new Date(entry.created_at).toLocaleString(i18n.language)
-              : "";
-            return (
-              <button
-                type="button"
-                key={entry.id}
-                data-note-id={entry.id}
-                className="qs-quick-row"
-                onClick={() => setSelectedId(entry.id)}
-              >
-                <div>
-                  <div className="qs-quick-row-title">
-                    {entryTitle(entry, t("quickNotes.untitled"))}
-                  </div>
-                  <div className="qs-quick-row-meta">
-                    <span>{recorded}</span>
-                    <span>{formatQuickNoteDuration(entry.duration_ms)}</span>
-                    {endReasonKey(entry.capture_end_reason) && (
-                      <span>{t(endReasonKey(entry.capture_end_reason)!)}</span>
-                    )}
-                  </div>
-                </div>
-                {status && (
-                  <span className="qs-quick-status" data-kind={status}>
-                    {t(`quickNotes.status.${status}`)}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <QuickNoteList
+        entries={entries}
+        retryingId={actions.retryingId}
+        onOpen={setSelectedId}
+        onRetry={actions.retry}
+      />
     </div>
   );
 };
