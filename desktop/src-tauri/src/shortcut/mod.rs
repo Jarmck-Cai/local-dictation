@@ -13,6 +13,7 @@ mod handler;
 pub mod handy_keys;
 mod registration_lifecycle;
 pub mod tauri_impl;
+mod win_recording_poll;
 
 use log::{debug, error, info, warn};
 use serde::Serialize;

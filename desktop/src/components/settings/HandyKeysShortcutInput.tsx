@@ -81,6 +81,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
 
   const cancelRecording = useCallback(async () => {
     if (!isRecordingRef.current) return;
+    isRecordingRef.current = false;
 
     clearListen();
     await stopBackendRecording();
@@ -89,6 +90,8 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
   }, [shortcutId, updateBinding, t]);
 
   const commitAndStop = async (keysToCommit: string) => {
+    if (!isRecordingRef.current) return;
+    isRecordingRef.current = false;
     try {
       await updateBinding(shortcutId, keysToCommit);
     } catch (error) {
@@ -142,6 +145,34 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     return () => window.removeEventListener("click", handleClickOutside);
   }, [isRecording, cancelRecording]);
 
+  // While recording, keep keys out of WebView2 (F6/F8 tab focus, Tab, Space)
+  // and treat a lone Escape as cancel rather than a saved shortcut.
+  useEffect(() => {
+    const suppressBrowserKeys = (e: KeyboardEvent) => {
+      if (!isRecordingRef.current) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (
+        e.type === "keydown" &&
+        e.key === "Escape" &&
+        !e.repeat &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.shiftKey
+      ) {
+        void cancelRecording();
+      }
+    };
+
+    window.addEventListener("keydown", suppressBrowserKeys, true);
+    window.addEventListener("keyup", suppressBrowserKeys, true);
+    return () => {
+      window.removeEventListener("keydown", suppressBrowserKeys, true);
+      window.removeEventListener("keyup", suppressBrowserKeys, true);
+    };
+  }, [cancelRecording]);
+
   const startRecording = async () => {
     if (isRecordingRef.current || disabled) return;
 
@@ -149,16 +180,30 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     originalBindingRef.current = storedBinding;
     setOriginalBinding(storedBinding);
 
+    // Clear previous capture state before listen/start so early events survive.
+    setCurrentKeys("");
+    currentKeysRef.current = "";
+    keyedShortcutRef.current = "";
+    modifierOnlyShortcutRef.current = "";
+    isRecordingRef.current = true;
+    setIsRecording(true);
+
     try {
       // Listen before starting the backend recorder so the first key events
       // cannot be dropped. The ref is set first so those events are accepted.
-      isRecordingRef.current = true;
       const unlisten = await listen<HandyKeysEvent>(
         "handy-keys-event",
         async (event) => {
           if (!isRecordingRef.current) return;
 
           const { hotkey_string, is_key_down, key, modifiers } = event.payload;
+
+          if (key === "escape" && modifiers.length === 0) {
+            if (is_key_down) {
+              await cancelRecording();
+            }
+            return;
+          }
 
           if (is_key_down && hotkey_string) {
             if (key) {
@@ -189,6 +234,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
       const result = await commands.startHandyKeysRecording(shortcutId);
       if (result.status === "error") {
         isRecordingRef.current = false;
+        setIsRecording(false);
         clearListen();
         originalBindingRef.current = "";
         setOriginalBinding("");
@@ -208,15 +254,9 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
         }
         return;
       }
-
-      isRecordingRef.current = true;
-      setIsRecording(true);
-      setCurrentKeys("");
-      currentKeysRef.current = "";
-      keyedShortcutRef.current = "";
-      modifierOnlyShortcutRef.current = "";
     } catch (error) {
       isRecordingRef.current = false;
+      setIsRecording(false);
       clearListen();
       originalBindingRef.current = "";
       setOriginalBinding("");
